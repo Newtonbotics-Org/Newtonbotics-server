@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const ContactSubmission = require('../models/ContactSubmission');
+const { verifyToken, requireAdmin } = require('../middleware/auth');
 const { sendContactAcknowledgement, sendContactNotificationToAdmin } = require('../services/emailService');
 const logger = require('../utils/logger');
 
@@ -92,6 +93,9 @@ router.post('/submit', async (req, res) => {
   }
 });
 
+// All contact management and statistics routes require an authenticated admin
+router.use(verifyToken, requireAdmin);
+
 // GET /api/contact/submissions - List contact submissions (admin only)
 router.get('/submissions', async (req, res) => {
   try {
@@ -176,7 +180,7 @@ router.put('/submissions/:id', async (req, res) => {
     if (response) {
       updateData.response = response;
       updateData.respondedAt = new Date();
-      updateData.respondedBy = req.user?._id; // TODO: Get from auth middleware
+      updateData.respondedBy = req.user.id || req.user._id;
     }
 
     const submission = await ContactSubmission.findByIdAndUpdate(

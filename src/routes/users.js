@@ -94,7 +94,31 @@ const createUserValidation = [
     .withMessage('Please provide a valid phone number'),
 ];
 
-const updateUserValidation = [
+const EDITABLE_PROFILE_FIELDS = [
+  'firstName',
+  'lastName',
+  'studentId',
+  'department',
+  'yearOfStudy',
+  'academicStartYear',
+  'phone',
+  'bio',
+  'skills',
+  'profileImageUrl',
+  'preferences',
+];
+
+function pickEditableProfileFields(body) {
+  if (!body || typeof body !== 'object') return {};
+  return EDITABLE_PROFILE_FIELDS.reduce((acc, field) => {
+    if (Object.prototype.hasOwnProperty.call(body, field) && body[field] !== undefined) {
+      acc[field] = body[field];
+    }
+    return acc;
+  }, {});
+}
+
+const commonProfileValidation = [
   body('firstName')
     .optional()
     .trim()
@@ -110,11 +134,6 @@ const updateUserValidation = [
     .withMessage('Last name must be between 2 and 100 characters')
     .matches(/^[a-zA-Z\s\-']+$/)
     .withMessage('Last name can only contain letters, spaces, hyphens, and apostrophes'),
-  
-  body('role')
-    .optional()
-    .isIn(['student', 'team_member', 'mentor', 'researcher', 'community', 'admin'])
-    .withMessage('Invalid role specified'),
   
   body('studentId')
     .optional()
@@ -166,7 +185,21 @@ const updateUserValidation = [
     .trim()
     .isURL({ protocols: ['http','https'], require_protocol: true })
     .withMessage('Profile image must be a valid URL'),
-  
+
+  body('preferences')
+    .optional()
+    .isObject()
+    .withMessage('Preferences must be an object'),
+];
+
+const updateUserValidation = [
+  ...commonProfileValidation,
+
+  body('role')
+    .optional()
+    .isIn(['student', 'team_member', 'mentor', 'researcher', 'community', 'admin'])
+    .withMessage('Invalid role specified'),
+
   body('subroles')
     .optional()
     .isArray()
@@ -185,7 +218,7 @@ const updateUserValidation = [
 ];
 
 const updateProfileValidation = [
-  ...updateUserValidation,
+  ...commonProfileValidation,
   body().custom((_, { req }) => {
     const hasAcademicYear = req.body.yearOfStudy !== undefined || req.body.academicStartYear !== undefined;
     if (req.user.role !== 'student' || !hasAcademicYear) return true;
@@ -729,14 +762,7 @@ router.put('/profile', updateProfileValidation, asyncHandler(async (req, res) =>
     throw validationErrorHandler(errors);
   }
 
-  const updateData = { ...req.body };
-  
-  // Remove fields that cannot be updated by regular users
-  delete updateData.role;
-  delete updateData.permissions;
-  delete updateData.isActive;
-  delete updateData.emailVerified;
-  delete updateData.email;
+  const updateData = pickEditableProfileFields(req.body);
 
   const user = await User.findById(req.user.id);
   

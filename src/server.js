@@ -13,6 +13,7 @@ require('dotenv').config();
 const { connectDB, getConnectionStatus } = require('./config/database');
 const { connectRedis } = require('./config/redis');
 const { setupSocketIO } = require('./config/socket');
+const { createCorsOptions } = require('./config/cors');
 const logger = require('./utils/logger');
 const { errorHandler } = require('./middleware/errorHandler');
 const notFoundHandler = require('./middleware/notFoundHandler');
@@ -43,6 +44,7 @@ const subroleRoutes = require('./routes/subroles');
 const attendanceRoutes = require('./routes/attendance');
 const impactMetricsRoutes = require('./routes/impactMetrics');
 const envVaultRoutes = require('./routes/envVault');
+const achievementRoutes = require('./routes/achievements');
 const { default: mongoose } = require('mongoose');
 const ContactSubmission = require('./models/ContactSubmission');
 const User = require('./models/User');
@@ -65,13 +67,10 @@ app.use(helmet({
   crossOriginEmbedderPolicy: false,
 }));
 
-// CORS configuration (simplified to allow all origins; tighten later if needed)
-app.use(cors({
-  origin: true,
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
-}));
+// CORS configuration using explicit origin allowlist
+const corsOptions = createCorsOptions();
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 // Request context & simple console logging
 app.use(require('./middleware/requestContext'));
@@ -177,6 +176,7 @@ app.use('/api/subroles', subroleRoutes);
 app.use('/api/attendance', attendanceRoutes);
 app.use('/api/impact-metrics', impactMetricsRoutes);
 app.use('/api/env-vault', envVaultRoutes);
+app.use('/api/achievements', achievementRoutes);
 
 // Error handling middleware
 app.use(notFoundHandler);

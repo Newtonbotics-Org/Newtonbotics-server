@@ -14,11 +14,53 @@ const {
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
 const Project = require('../models/Project');
 const User = require('../models/User');
+const ProjectComponent = require('../models/ProjectComponent');
+const ComponentRequest = require('../models/ComponentRequest');
+const Achievement = require('../models/Achievement');
+const ProjectRequest = require('../models/ProjectRequest');
 const { sendProjectCreatedNotification, sendProjectStatusChangedEmail } = require('../services/emailService');
 const logger = require('../utils/logger');
 
 // Helpers
 const ensureObjectId = (id) => (mongoose.Types.ObjectId.isValid(id) ? new mongoose.Types.ObjectId(id) : null);
+
+async function deleteProjectWithCleanup(objId) {
+  const session = await mongoose.startSession();
+  let deleted = null;
+  try {
+    await session.withTransaction(async () => {
+      deleted = await Project.findByIdAndDelete(objId, { session });
+      if (!deleted) {
+        throw notFoundErrorHandler('Project');
+      }
+
+      // Remove project-owned records and unlink optional historical references.
+      // Shared Equipment quantities/checkouts and InventoryTransfer audit records are preserved.
+      await Promise.all([
+        ProjectComponent.deleteMany({ projectId: objId }, { session }),
+        ComponentRequest.deleteMany({ projectId: objId }, { session }),
+        User.updateMany(
+          { 'currentProjects.projectId': objId },
+          { $pull: { currentProjects: { projectId: objId } } },
+          { session }
+        ),
+        Achievement.updateMany(
+          { projectId: objId },
+          { $unset: { projectId: '' } },
+          { session }
+        ),
+        ProjectRequest.updateMany(
+          { projectId: objId },
+          { $unset: { projectId: '' } },
+          { session }
+        ),
+      ]);
+    });
+  } finally {
+    await session.endSession();
+  }
+  return deleted;
+}
 
 // GET /api/projects - list with filters
 router.get(
@@ -435,16 +477,7 @@ router.delete(
       deletedAt: new Date().toISOString()
     });
     
-    const deleted = await Project.findByIdAndDelete(objId);
-    if (!deleted) {
-      // This should not happen since we already checked project existence above
-      logger.error(`Project deletion failed - project not found during deletion`, {
-        projectId: id,
-        deletedBy: req.user.id,
-        deletedByEmail: req.user.email
-      });
-      throw notFoundErrorHandler('Project');
-    }
+    const deleted = await deleteProjectWithCleanup(objId);
     
     res.json({ 
       success: true, 
@@ -520,17 +553,7 @@ router.delete(
       deletedAt: new Date().toISOString()
     });
     
-    const deleted = await Project.findByIdAndDelete(objId);
-    if (!deleted) {
-      // This should not happen since we already checked project existence above
-      // But let's handle it gracefully
-      logger.error(`Project deletion failed - project not found during deletion`, {
-        projectId: id,
-        teamLeaderId: req.user.id,
-        teamLeaderEmail: req.user.email
-      });
-      throw notFoundErrorHandler('Project');
-    }
+    const deleted = await deleteProjectWithCleanup(objId);
     
     res.json({ 
       success: true, 

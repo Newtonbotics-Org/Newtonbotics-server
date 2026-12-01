@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const { body, validationResult } = require('express-validator');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -764,6 +765,37 @@ router.post('/reset-password', resetPasswordValidation, asyncHandler(async (req,
   }
 }));
 
+const OTP_TTL_SECONDS = 600;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_REQUEST_WINDOW_MS = 60 * 60 * 1000;
+const OTP_MAX_REQUESTS_PER_WINDOW = 5;
+const OTP_VERIFY_WINDOW_MS = 15 * 60 * 1000;
+const OTP_MAX_VERIFY_ATTEMPTS_PER_WINDOW = 15;
+const GENERIC_OTP_SENT_MESSAGE = 'If an account with that email exists, an OTP has been sent to your email address';
+const GENERIC_OTP_INVALID_MESSAGE = 'Invalid or expired OTP';
+
+const inMemoryRateBuckets = new Map();
+
+function checkInMemoryRateLimit(key, maxCount, windowMs, now = Date.now()) {
+  if (inMemoryRateBuckets.size > 5000) {
+    for (const [bucketKey, bucket] of inMemoryRateBuckets.entries()) {
+      if (bucket.resetAt <= now) {
+        inMemoryRateBuckets.delete(bucketKey);
+      }
+    }
+  }
+  const existing = inMemoryRateBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    inMemoryRateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (existing.count >= maxCount) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
+
 // @route   POST /api/auth/forgot-password-otp
 // @desc    Send 6-digit OTP for password reset
 // @access  Public
@@ -774,47 +806,79 @@ router.post('/forgot-password-otp', sendOtpValidation, asyncHandler(async (req, 
   }
 
   const { email } = req.body;
+  const now = Date.now();
+  const clientIp = req.ip || 'unknown';
 
-  const user = await User.findOne({ email });
-  if (!user) {
-    return res.json({ success: false, message: 'No account found with this email address' });
-  }
-
-  // Simple rate limit per email (5 per hour) when Redis is available
   if (isRedisEnabled()) {
     const redisClient = getRedisClient();
-    const key = `otp_req:${email}`;
-    const count = await redisClient.incr(key);
-    if (count === 1) {
-      await redisClient.expire(key, 3600);
+    const emailKey = `otp_req:${email}`;
+    const ipKey = `otp_req_ip:${clientIp}`;
+    const [emailCount, ipCount] = await Promise.all([
+      redisClient.incr(emailKey),
+      redisClient.incr(ipKey),
+    ]);
+    if (emailCount === 1) await redisClient.expire(emailKey, 3600);
+    if (ipCount === 1) await redisClient.expire(ipKey, 3600);
+    if (emailCount > OTP_MAX_REQUESTS_PER_WINDOW || ipCount > OTP_MAX_REQUESTS_PER_WINDOW * 3) {
+      return res.status(429).json({ success: false, message: 'Too many OTP requests. Try again later.' });
     }
-    if (count > 5) {
+  } else {
+    const emailAllowed = checkInMemoryRateLimit(`otp_req:${email}`, OTP_MAX_REQUESTS_PER_WINDOW, OTP_REQUEST_WINDOW_MS, now);
+    const ipAllowed = checkInMemoryRateLimit(`otp_req_ip:${clientIp}`, OTP_MAX_REQUESTS_PER_WINDOW * 3, OTP_REQUEST_WINDOW_MS, now);
+    if (!emailAllowed || !ipAllowed) {
       return res.status(429).json({ success: false, message: 'Too many OTP requests. Try again later.' });
     }
   }
 
-  // Generate OTP
-  const otp = (Math.floor(100000 + Math.random() * 900000)).toString();
-
-  if (isRedisEnabled()) {
-    const redisClient = getRedisClient();
-    const otpHash = await bcrypt.hash(otp, 10);
-    await redisClient.setEx(`password_reset_otp:${user._id}`, 600, otpHash); // 10 minutes
-    await sendPasswordResetOtpEmail({ email: user.email, otp });
-    logger.logAuth('password_reset_otp_sent', user._id, true, { email: user.email, ip: req.ip });
-    return res.json({ success: true, message: 'OTP has been sent to your email address' });
-  } else {
-    // No Redis: embed hashed OTP in a short-lived JWT returned to client
-    const otpHash = await bcrypt.hash(otp, 10);
-    const otpToken = jwt.sign(
-      { sub: user._id, type: 'password_reset_otp_challenge', otpHash },
-      process.env.JWT_SECRET,
-      { expiresIn: '10m' }
-    );
-    await sendPasswordResetOtpEmail({ email: user.email, otp });
-    logger.logAuth('password_reset_otp_sent', user._id, true, { email: user.email, ip: req.ip });
-    return res.json({ success: true, message: 'OTP has been sent to your email address', data: { otpToken } });
+  const user = await User.findOne({ email }).select(
+    '+passwordResetOtp.requestCount +passwordResetOtp.requestWindowStart'
+  );
+  if (!user || !user.isActive) {
+    return res.json({ success: true, message: GENERIC_OTP_SENT_MESSAGE });
   }
+
+  if (!isRedisEnabled()) {
+    const prevWindowStart = user.passwordResetOtp?.requestWindowStart
+      ? new Date(user.passwordResetOtp.requestWindowStart).getTime()
+      : 0;
+    const inSameWindow = prevWindowStart > 0 && now - prevWindowStart < OTP_REQUEST_WINDOW_MS;
+    const nextRequestCount = inSameWindow ? (user.passwordResetOtp?.requestCount || 0) + 1 : 1;
+
+    if (nextRequestCount > OTP_MAX_REQUESTS_PER_WINDOW) {
+      return res.status(429).json({ success: false, message: 'Too many OTP requests. Try again later.' });
+    }
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = await bcrypt.hash(otp, 10);
+    const expiresAt = new Date(now + OTP_TTL_SECONDS * 1000);
+    const windowStart = inSameWindow ? new Date(prevWindowStart) : new Date(now);
+
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          'passwordResetOtp.hash': otpHash,
+          'passwordResetOtp.expiresAt': expiresAt,
+          'passwordResetOtp.attempts': 0,
+          'passwordResetOtp.requestCount': nextRequestCount,
+          'passwordResetOtp.requestWindowStart': windowStart,
+        },
+      }
+    );
+
+    await sendPasswordResetOtpEmail({ email: user.email, otp });
+    logger.logAuth('password_reset_otp_sent', user._id, true, { email: user.email, ip: req.ip });
+    return res.json({ success: true, message: GENERIC_OTP_SENT_MESSAGE });
+  }
+
+  const otp = crypto.randomInt(100000, 1000000).toString();
+  const redisClient = getRedisClient();
+  const otpHash = await bcrypt.hash(otp, 10);
+  await redisClient.setEx(`password_reset_otp:${user._id}`, OTP_TTL_SECONDS, otpHash);
+  await redisClient.del(`password_reset_otp_attempts:${user._id}`);
+  await sendPasswordResetOtpEmail({ email: user.email, otp });
+  logger.logAuth('password_reset_otp_sent', user._id, true, { email: user.email, ip: req.ip });
+  return res.json({ success: true, message: GENERIC_OTP_SENT_MESSAGE });
 }));
 
 // @route   POST /api/auth/verify-reset-otp
@@ -827,47 +891,131 @@ router.post('/verify-reset-otp', verifyOtpValidation, asyncHandler(async (req, r
   }
 
   const { email, otp } = req.body;
-  const user = await User.findOne({ email });
-  if (!user) {
-    throw new Error('Invalid OTP or email');
+  const now = Date.now();
+  const clientIp = req.ip || 'unknown';
+
+  if (isRedisEnabled()) {
+    const redisClient = getRedisClient();
+    const verifyIpKey = `otp_verify_ip:${clientIp}`;
+    const ipAttempts = await redisClient.incr(verifyIpKey);
+    if (ipAttempts === 1) await redisClient.expire(verifyIpKey, 900);
+    if (ipAttempts > OTP_MAX_VERIFY_ATTEMPTS_PER_WINDOW) {
+      return res.status(429).json({ success: false, message: 'Too many OTP verification attempts. Try again later.' });
+    }
+  } else {
+    const ipAllowed = checkInMemoryRateLimit(`otp_verify_ip:${clientIp}`, OTP_MAX_VERIFY_ATTEMPTS_PER_WINDOW, OTP_VERIFY_WINDOW_MS, now);
+    if (!ipAllowed) {
+      return res.status(429).json({ success: false, message: 'Too many OTP verification attempts. Try again later.' });
+    }
+  }
+
+  const user = await User.findOne({ email }).select(
+    '+passwordResetOtp.hash +passwordResetOtp.expiresAt +passwordResetOtp.attempts'
+  );
+  if (!user || !user.isActive) {
+    throw new ApiError(400, GENERIC_OTP_INVALID_MESSAGE);
   }
 
   if (isRedisEnabled()) {
     const redisClient = getRedisClient();
-    const storedHash = await redisClient.get(`password_reset_otp:${user._id}`);
+    const otpKey = `password_reset_otp:${user._id}`;
+    const attemptsKey = `password_reset_otp_attempts:${user._id}`;
+    const [storedHash, currentAttemptsRaw] = await Promise.all([
+      redisClient.get(otpKey),
+      redisClient.get(attemptsKey),
+    ]);
+
     if (!storedHash) {
-      throw new Error('OTP expired or not found');
+      throw new ApiError(400, GENERIC_OTP_INVALID_MESSAGE);
     }
+
+    const currentAttempts = Number(currentAttemptsRaw || 0);
+    if (currentAttempts >= OTP_MAX_ATTEMPTS) {
+      await Promise.all([redisClient.del(otpKey), redisClient.del(attemptsKey)]);
+      throw new ApiError(429, 'Too many invalid OTP attempts. Please request a new OTP.');
+    }
+
     const ok = await bcrypt.compare(otp, storedHash);
     if (!ok) {
-      throw new Error('Invalid OTP');
+      const nextAttempts = await redisClient.incr(attemptsKey);
+      if (nextAttempts === 1) {
+        await redisClient.expire(attemptsKey, OTP_TTL_SECONDS);
+      }
+      if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+        await Promise.all([redisClient.del(otpKey), redisClient.del(attemptsKey)]);
+        throw new ApiError(429, 'Too many invalid OTP attempts. Please request a new OTP.');
+      }
+      throw new ApiError(400, GENERIC_OTP_INVALID_MESSAGE);
     }
-    // consume OTP
-    await redisClient.del(`password_reset_otp:${user._id}`);
+
+    await Promise.all([redisClient.del(otpKey), redisClient.del(attemptsKey)]);
   } else {
-    const { otpToken } = req.body;
-    if (!otpToken) {
-      throw new Error('OTP token is required');
+    const otpState = user.passwordResetOtp;
+    if (!otpState?.hash || !otpState?.expiresAt || new Date(otpState.expiresAt).getTime() <= now) {
+      if (otpState?.hash || otpState?.expiresAt) {
+        await User.updateOne(
+          { _id: user._id },
+          { $unset: { 'passwordResetOtp.hash': '', 'passwordResetOtp.expiresAt': '' }, $set: { 'passwordResetOtp.attempts': 0 } }
+        );
+      }
+      throw new ApiError(400, GENERIC_OTP_INVALID_MESSAGE);
     }
-    try {
-      const decoded = jwt.verify(otpToken, process.env.JWT_SECRET);
-      if (decoded.type !== 'password_reset_otp_challenge' || String(decoded.sub) !== String(user._id)) {
-        throw new Error('Invalid OTP token');
-      }
-      const ok = await bcrypt.compare(otp, decoded.otpHash);
-      if (!ok) {
-        throw new Error('Invalid OTP');
-      }
-    } catch (e) {
-      if (e.name === 'TokenExpiredError') {
-        throw new Error('OTP token expired');
-      }
-      throw e;
+
+    const currentAttempts = Number(otpState.attempts || 0);
+    if (currentAttempts >= OTP_MAX_ATTEMPTS) {
+      await User.updateOne(
+        { _id: user._id },
+        { $unset: { 'passwordResetOtp.hash': '', 'passwordResetOtp.expiresAt': '' }, $set: { 'passwordResetOtp.attempts': 0 } }
+      );
+      throw new ApiError(429, 'Too many invalid OTP attempts. Please request a new OTP.');
     }
+
+    const ok = await bcrypt.compare(otp, otpState.hash);
+    if (!ok) {
+      const nextAttempts = currentAttempts + 1;
+      if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+        await User.updateOne(
+          { _id: user._id },
+          { $unset: { 'passwordResetOtp.hash': '', 'passwordResetOtp.expiresAt': '' }, $set: { 'passwordResetOtp.attempts': 0 } }
+        );
+        throw new ApiError(429, 'Too many invalid OTP attempts. Please request a new OTP.');
+      }
+      await User.updateOne(
+        { _id: user._id },
+        { $set: { 'passwordResetOtp.attempts': nextAttempts } }
+      );
+      throw new ApiError(400, GENERIC_OTP_INVALID_MESSAGE);
+    }
+
+    const resetJti = crypto.randomUUID();
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $unset: { 'passwordResetOtp.hash': '', 'passwordResetOtp.expiresAt': '' },
+        $set: {
+          'passwordResetOtp.attempts': 0,
+          'passwordResetOtp.resetTokenJti': resetJti,
+          'passwordResetOtp.resetTokenExpiresAt': new Date(Date.now() + 15 * 60 * 1000),
+        },
+      }
+    );
+
+    const token = jwt.sign(
+      { sub: user._id, type: 'password_reset_otp', jti: resetJti },
+      process.env.JWT_SECRET,
+      { expiresIn: '15m' }
+    );
+
+    logger.logAuth('password_reset_otp_verified', user._id, true, { email: user.email, ip: req.ip });
+    return res.json({ success: true, data: { token }, message: 'OTP verified' });
   }
 
-  // Issue a short-lived reset token (15 minutes)
-  const token = jwt.sign({ sub: user._id, type: 'password_reset_otp' }, process.env.JWT_SECRET, { expiresIn: '15m' });
+  // Issue a short-lived reset token (15 minutes) for Redis mode
+  const token = jwt.sign(
+    { sub: user._id, type: 'password_reset_otp', jti: crypto.randomUUID() },
+    process.env.JWT_SECRET,
+    { expiresIn: '15m' }
+  );
 
   logger.logAuth('password_reset_otp_verified', user._id, true, { email: user.email, ip: req.ip });
 
@@ -887,13 +1035,45 @@ router.post('/reset-password-otp', resetWithTokenValidation, asyncHandler(async 
 
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    if (decoded.type !== 'password_reset_otp') {
-      throw new Error('Invalid token type');
+    if (decoded.type !== 'password_reset_otp' || typeof decoded.jti !== 'string' || !decoded.jti) {
+      throw new ApiError(400, 'Invalid reset token');
     }
 
     const user = await User.findById(decoded.sub);
     if (!user || !user.isActive) {
-      throw new Error('User not found or inactive');
+      throw new ApiError(400, 'User not found or inactive');
+    }
+
+    if (isRedisEnabled()) {
+      const redisClient = getRedisClient();
+      const nowSec = Math.floor(Date.now() / 1000);
+      const ttlSeconds = Math.max(1, (decoded.exp || nowSec + 900) - nowSec);
+      const consumed = await redisClient.set(`blacklist:reset_otp_jti:${decoded.jti}`, '1', {
+        NX: true,
+        EX: ttlSeconds,
+      });
+      if (!consumed) {
+        throw new ApiError(400, 'Reset token has already been used');
+      }
+    } else {
+      const consumed = await User.findOneAndUpdate(
+        {
+          _id: user._id,
+          isActive: true,
+          'passwordResetOtp.resetTokenJti': decoded.jti,
+          'passwordResetOtp.resetTokenExpiresAt': { $gt: new Date() },
+        },
+        {
+          $unset: {
+            'passwordResetOtp.resetTokenJti': '',
+            'passwordResetOtp.resetTokenExpiresAt': '',
+          },
+        },
+        { new: true }
+      );
+      if (!consumed) {
+        throw new ApiError(400, 'Reset token has already been used or expired');
+      }
     }
 
     user.passwordHash = newPassword;
@@ -910,10 +1090,10 @@ router.post('/reset-password-otp', resetWithTokenValidation, asyncHandler(async 
 
   } catch (error) {
     if (error.name === 'JsonWebTokenError') {
-      throw new Error('Invalid reset token');
+      throw new ApiError(400, 'Invalid reset token');
     }
     if (error.name === 'TokenExpiredError') {
-      throw new Error('Reset token expired');
+      throw new ApiError(400, 'Reset token expired');
     }
     throw error;
   }
