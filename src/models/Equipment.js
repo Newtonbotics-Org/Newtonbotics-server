@@ -49,6 +49,10 @@ const equipmentSchema = new mongoose.Schema(
 );
 
 equipmentSchema.index({ categoryId: 1, status: 1 });
+equipmentSchema.index({ 'checkouts._id': 1 });
+equipmentSchema.index({ 'checkouts.userId': 1, 'checkouts.status': 1 });
+equipmentSchema.index({ 'checkouts.projectId': 1, 'checkouts.status': 1 });
+equipmentSchema.index({ 'checkouts.status': 1, 'checkouts.checkoutDate': -1 });
 
 module.exports = mongoose.model('Equipment', equipmentSchema);
 

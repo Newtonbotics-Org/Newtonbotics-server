@@ -153,6 +153,22 @@ const userSchema = new mongoose.Schema({
   lastLogin: {
     type: Date
   },
+  passwordResetOtp: {
+    hash: { type: String, select: false },
+    expiresAt: { type: Date, select: false },
+    attempts: { type: Number, default: 0, select: false },
+    requestCount: { type: Number, default: 0, select: false },
+    requestWindowStart: { type: Date, select: false },
+    resetTokenJti: { type: String, select: false },
+    resetTokenExpiresAt: { type: Date, select: false },
+  },
+  envVaultOtp: {
+    hash: { type: String, select: false },
+    expiresAt: { type: Date, select: false },
+    attempts: { type: Number, default: 0, select: false },
+    requestCount: { type: Number, default: 0, select: false },
+    requestWindowStart: { type: Date, select: false },
+  },
   permissions: [{
     type: String,
     enum: {

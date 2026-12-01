@@ -1,13 +1,21 @@
 const express = require('express');
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
 
 const { verifyToken, requireAdmin } = require('../middleware/auth');
-const { asyncHandler, validationErrorHandler, authorizationErrorHandler, authenticationErrorHandler } = require('../middleware/errorHandler');
+const {
+  asyncHandler,
+  ApiError,
+  validationErrorHandler,
+  authorizationErrorHandler,
+  authenticationErrorHandler,
+} = require('../middleware/errorHandler');
 const { getRedisClient } = require('../config/redis');
 const EnvVault = require('../models/EnvVault');
+const User = require('../models/User');
 const { sendEnvVaultOtpEmail } = require('../services/emailService');
 const logger = require('../utils/logger');
 const { ENV_VAULT_SEED } = require('../data/envVaultSeed');
@@ -15,6 +23,34 @@ const { ENV_VAULT_SEED } = require('../data/envVaultSeed');
 const SUPER_ADMIN_EMAIL = 'monu2feb2004@gmail.com';
 const isRedisEnabled = () => process.env.REDIS_ENABLED === 'true';
 const UNLOCK_HEADER = 'x-env-vault-unlock';
+const OTP_TTL_SECONDS = 600;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_REQUEST_WINDOW_MS = 60 * 60 * 1000;
+const OTP_MAX_REQUESTS_PER_WINDOW = 5;
+const OTP_VERIFY_WINDOW_MS = 15 * 60 * 1000;
+const OTP_MAX_VERIFY_ATTEMPTS_PER_WINDOW = 15;
+
+const inMemoryVaultRateBuckets = new Map();
+
+function checkInMemoryVaultRateLimit(key, maxCount, windowMs, now = Date.now()) {
+  if (inMemoryVaultRateBuckets.size > 1000) {
+    for (const [bucketKey, bucket] of inMemoryVaultRateBuckets.entries()) {
+      if (bucket.resetAt <= now) {
+        inMemoryVaultRateBuckets.delete(bucketKey);
+      }
+    }
+  }
+  const existing = inMemoryVaultRateBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    inMemoryVaultRateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (existing.count >= maxCount) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
 
 function requireSuperAdmin(req, res, next) {
   if (!req.user) {
@@ -68,28 +104,30 @@ router.post(
   requireSuperAdmin,
   asyncHandler(async (req, res) => {
     const email = req.user.email;
+    const now = Date.now();
+    const clientIp = req.ip || 'unknown';
 
     if (isRedisEnabled()) {
       const redisClient = getRedisClient();
-      const key = `env_vault_otp_req:${email}`;
-      const count = await redisClient.incr(key);
-      if (count === 1) {
-        await redisClient.expire(key, 3600);
-      }
-      if (count > 5) {
+      const emailKey = `env_vault_otp_req:${email}`;
+      const ipKey = `env_vault_otp_req_ip:${clientIp}`;
+      const [count, ipCount] = await Promise.all([
+        redisClient.incr(emailKey),
+        redisClient.incr(ipKey),
+      ]);
+      if (count === 1) await redisClient.expire(emailKey, 3600);
+      if (ipCount === 1) await redisClient.expire(ipKey, 3600);
+      if (count > OTP_MAX_REQUESTS_PER_WINDOW || ipCount > OTP_MAX_REQUESTS_PER_WINDOW * 3) {
         return res.status(429).json({
           success: false,
           message: 'Too many OTP requests. Try again later.',
         });
       }
-    }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpHash = await bcrypt.hash(otp, 10);
-
-    if (isRedisEnabled()) {
-      const redisClient = getRedisClient();
-      await redisClient.setEx(`env_vault_otp:${req.user.id}`, 600, otpHash);
+      const otp = crypto.randomInt(100000, 1000000).toString();
+      const otpHash = await bcrypt.hash(otp, 10);
+      await redisClient.setEx(`env_vault_otp:${req.user.id}`, OTP_TTL_SECONDS, otpHash);
+      await redisClient.del(`env_vault_otp_attempts:${req.user.id}`);
       await sendEnvVaultOtpEmail({ email, otp });
       logger.logAuth('env_vault_otp_sent', req.user.id, true, { email, ip: req.ip });
       return res.json({
@@ -98,17 +136,62 @@ router.post(
       });
     }
 
-    const otpToken = jwt.sign(
-      { sub: req.user.id, type: 'env_vault_otp_challenge', otpHash, email },
-      process.env.JWT_SECRET,
-      { expiresIn: '10m' }
+    const ipAllowed = checkInMemoryVaultRateLimit(
+      `env_vault_otp_req_ip:${clientIp}`,
+      OTP_MAX_REQUESTS_PER_WINDOW * 3,
+      OTP_REQUEST_WINDOW_MS,
+      now
     );
+    if (!ipAllowed) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many OTP requests. Try again later.',
+      });
+    }
+
+    const user = await User.findById(req.user.id).select(
+      '+envVaultOtp.requestCount +envVaultOtp.requestWindowStart'
+    );
+    if (!user || !user.isActive) {
+      throw authenticationErrorHandler();
+    }
+
+    const prevWindowStart = user.envVaultOtp?.requestWindowStart
+      ? new Date(user.envVaultOtp.requestWindowStart).getTime()
+      : 0;
+    const inSameWindow = prevWindowStart > 0 && now - prevWindowStart < OTP_REQUEST_WINDOW_MS;
+    const nextRequestCount = inSameWindow ? (user.envVaultOtp?.requestCount || 0) + 1 : 1;
+
+    if (nextRequestCount > OTP_MAX_REQUESTS_PER_WINDOW) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many OTP requests. Try again later.',
+      });
+    }
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = await bcrypt.hash(otp, 10);
+    const expiresAt = new Date(now + OTP_TTL_SECONDS * 1000);
+    const windowStart = inSameWindow ? new Date(prevWindowStart) : new Date(now);
+
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          'envVaultOtp.hash': otpHash,
+          'envVaultOtp.expiresAt': expiresAt,
+          'envVaultOtp.attempts': 0,
+          'envVaultOtp.requestCount': nextRequestCount,
+          'envVaultOtp.requestWindowStart': windowStart,
+        },
+      }
+    );
+
     await sendEnvVaultOtpEmail({ email, otp });
     logger.logAuth('env_vault_otp_sent', req.user.id, true, { email, ip: req.ip });
     return res.json({
       success: true,
       message: `OTP has been sent to ${email}`,
-      data: { otpToken },
     });
   })
 );
@@ -127,41 +210,115 @@ router.post(
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
 
-    const { otp, otpToken } = req.body;
+    const { otp } = req.body;
+    const now = Date.now();
+    const clientIp = req.ip || 'unknown';
 
     if (isRedisEnabled()) {
       const redisClient = getRedisClient();
-      const storedHash = await redisClient.get(`env_vault_otp:${req.user.id}`);
-      if (!storedHash) {
-        throw new Error('OTP expired or not found');
+      const verifyIpKey = `env_vault_otp_verify_ip:${clientIp}`;
+      const ipAttempts = await redisClient.incr(verifyIpKey);
+      if (ipAttempts === 1) await redisClient.expire(verifyIpKey, 900);
+      if (ipAttempts > OTP_MAX_VERIFY_ATTEMPTS_PER_WINDOW) {
+        return res.status(429).json({
+          success: false,
+          message: 'Too many OTP verification attempts. Try again later.',
+        });
       }
+
+      const otpKey = `env_vault_otp:${req.user.id}`;
+      const attemptsKey = `env_vault_otp_attempts:${req.user.id}`;
+      const [storedHash, currentAttemptsRaw] = await Promise.all([
+        redisClient.get(otpKey),
+        redisClient.get(attemptsKey),
+      ]);
+
+      if (!storedHash) {
+        throw new ApiError(400, 'Invalid or expired OTP');
+      }
+
+      const currentAttempts = Number(currentAttemptsRaw || 0);
+      if (currentAttempts >= OTP_MAX_ATTEMPTS) {
+        await Promise.all([redisClient.del(otpKey), redisClient.del(attemptsKey)]);
+        throw new ApiError(429, 'Too many invalid OTP attempts. Please request a new OTP.');
+      }
+
       const ok = await bcrypt.compare(otp, storedHash);
       if (!ok) {
-        throw new Error('Invalid OTP');
+        const nextAttempts = await redisClient.incr(attemptsKey);
+        if (nextAttempts === 1) {
+          await redisClient.expire(attemptsKey, OTP_TTL_SECONDS);
+        }
+        if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+          await Promise.all([redisClient.del(otpKey), redisClient.del(attemptsKey)]);
+          throw new ApiError(429, 'Too many invalid OTP attempts. Please request a new OTP.');
+        }
+        throw new ApiError(400, 'Invalid or expired OTP');
       }
-      await redisClient.del(`env_vault_otp:${req.user.id}`);
+
+      await Promise.all([redisClient.del(otpKey), redisClient.del(attemptsKey)]);
     } else {
-      if (!otpToken) {
-        throw new Error('OTP token is required');
+      const ipAllowed = checkInMemoryVaultRateLimit(
+        `env_vault_otp_verify_ip:${clientIp}`,
+        OTP_MAX_VERIFY_ATTEMPTS_PER_WINDOW,
+        OTP_VERIFY_WINDOW_MS,
+        now
+      );
+      if (!ipAllowed) {
+        return res.status(429).json({
+          success: false,
+          message: 'Too many OTP verification attempts. Try again later.',
+        });
       }
-      try {
-        const decoded = jwt.verify(otpToken, process.env.JWT_SECRET);
-        if (
-          decoded.type !== 'env_vault_otp_challenge' ||
-          String(decoded.sub) !== String(req.user.id)
-        ) {
-          throw new Error('Invalid OTP token');
-        }
-        const ok = await bcrypt.compare(otp, decoded.otpHash);
-        if (!ok) {
-          throw new Error('Invalid OTP');
-        }
-      } catch (e) {
-        if (e.name === 'TokenExpiredError') {
-          throw new Error('OTP token expired');
-        }
-        throw e;
+
+      const user = await User.findById(req.user.id).select(
+        '+envVaultOtp.hash +envVaultOtp.expiresAt +envVaultOtp.attempts'
+      );
+      if (!user || !user.isActive) {
+        throw authenticationErrorHandler();
       }
+
+      const otpState = user.envVaultOtp;
+      if (!otpState?.hash || !otpState?.expiresAt || new Date(otpState.expiresAt).getTime() <= now) {
+        if (otpState?.hash || otpState?.expiresAt) {
+          await User.updateOne(
+            { _id: user._id },
+            { $unset: { 'envVaultOtp.hash': '', 'envVaultOtp.expiresAt': '' }, $set: { 'envVaultOtp.attempts': 0 } }
+          );
+        }
+        throw new ApiError(400, 'Invalid or expired OTP');
+      }
+
+      const currentAttempts = Number(otpState.attempts || 0);
+      if (currentAttempts >= OTP_MAX_ATTEMPTS) {
+        await User.updateOne(
+          { _id: user._id },
+          { $unset: { 'envVaultOtp.hash': '', 'envVaultOtp.expiresAt': '' }, $set: { 'envVaultOtp.attempts': 0 } }
+        );
+        throw new ApiError(429, 'Too many invalid OTP attempts. Please request a new OTP.');
+      }
+
+      const ok = await bcrypt.compare(otp, otpState.hash);
+      if (!ok) {
+        const nextAttempts = currentAttempts + 1;
+        if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+          await User.updateOne(
+            { _id: user._id },
+            { $unset: { 'envVaultOtp.hash': '', 'envVaultOtp.expiresAt': '' }, $set: { 'envVaultOtp.attempts': 0 } }
+          );
+          throw new ApiError(429, 'Too many invalid OTP attempts. Please request a new OTP.');
+        }
+        await User.updateOne(
+          { _id: user._id },
+          { $set: { 'envVaultOtp.attempts': nextAttempts } }
+        );
+        throw new ApiError(400, 'Invalid or expired OTP');
+      }
+
+      await User.updateOne(
+        { _id: user._id },
+        { $unset: { 'envVaultOtp.hash': '', 'envVaultOtp.expiresAt': '' }, $set: { 'envVaultOtp.attempts': 0 } }
+      );
     }
 
     const unlockToken = jwt.sign(

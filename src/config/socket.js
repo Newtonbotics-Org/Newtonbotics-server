@@ -1,18 +1,15 @@
 const { Server } = require('socket.io');
 const jwt = require('jsonwebtoken');
 const logger = require('../utils/logger');
+const { createCorsOptions } = require('./cors');
 
 let io = null;
 
 const setupSocketIO = (server) => {
+  const { origin } = createCorsOptions();
   io = new Server(server, {
     cors: {
-      origin: [
-        'http://localhost:3000',
-        'http://localhost:3003',
-        'http://localhost:3005',
-        process.env.CORS_ORIGIN
-      ].filter(Boolean), // Remove any undefined values
+      origin,
       credentials: true,
       methods: ['GET', 'POST'],
     },
