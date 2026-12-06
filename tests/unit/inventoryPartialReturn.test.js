@@ -47,11 +47,15 @@ function createApp() {
   return app;
 }
 
+const EQUIPMENT_ID = '507f1f77bcf86cd799439055';
+const CHECKOUT_ID = '507f1f77bcf86cd799439066';
+const PROJECT_ID = '507f1f77bcf86cd799439077';
+
 function makeCheckout(overrides = {}) {
   const data = {
-    _id: 'checkout-1',
+    _id: CHECKOUT_ID,
     userId: '507f1f77bcf86cd799439011',
-    projectId: 'project-1',
+    projectId: PROJECT_ID,
     quantity: 5,
     status: 'checked_out',
     checkoutDate: new Date('2026-01-01T00:00:00.000Z'),
@@ -77,7 +81,7 @@ function makeCheckout(overrides = {}) {
 
 function makeEquipment(checkout, currentQuantity = 10) {
   return {
-    _id: 'equip-1',
+    _id: EQUIPMENT_ID,
     name: 'Servo Motor',
     currentQuantity,
     checkouts: [checkout],
@@ -138,9 +142,9 @@ describe('PUT /api/inventory/equipment/:id/return partial & full return status h
     wireAtomicMock(equipment);
 
     const res = await request(createApp())
-      .put('/api/inventory/equipment/equip-1/return')
+      .put(`/api/inventory/equipment/${EQUIPMENT_ID}/return`)
       .set('Authorization', 'Bearer token')
-      .send({ checkoutId: 'checkout-1', quantity: 2, returnNotes: 'Returned 2 units' });
+      .send({ checkoutId: CHECKOUT_ID, quantity: 2, returnNotes: 'Returned 2 units' });
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
@@ -152,7 +156,7 @@ describe('PUT /api/inventory/equipment/:id/return partial & full return status h
     expect(equipment.checkouts[0].status).toBe('returned');
     expect(equipment.checkouts[1]).toEqual(
       expect.objectContaining({
-        projectId: 'project-1',
+        projectId: PROJECT_ID,
         quantity: 3,
         status: 'project_use',
         actualReturnDate: undefined,
@@ -169,9 +173,9 @@ describe('PUT /api/inventory/equipment/:id/return partial & full return status h
     wireAtomicMock(equipment);
 
     const res = await request(createApp())
-      .put('/api/inventory/equipment/equip-1/return')
+      .put(`/api/inventory/equipment/${EQUIPMENT_ID}/return`)
       .set('Authorization', 'Bearer token')
-      .send({ checkoutId: 'checkout-1', quantity: 1 });
+      .send({ checkoutId: CHECKOUT_ID, quantity: 1 });
 
     expect(res.status).toBe(200);
     expect(equipment.currentQuantity).toBe(7);
@@ -187,9 +191,9 @@ describe('PUT /api/inventory/equipment/:id/return partial & full return status h
     wireAtomicMock(equipment);
 
     const res = await request(createApp())
-      .put('/api/inventory/equipment/equip-1/return')
+      .put(`/api/inventory/equipment/${EQUIPMENT_ID}/return`)
       .set('Authorization', 'Bearer token')
-      .send({ checkoutId: 'checkout-1', quantity: 3 });
+      .send({ checkoutId: CHECKOUT_ID, quantity: 3 });
 
     expect(res.status).toBe(200);
     expect(res.body.data.checkout.status).toBe('returned');

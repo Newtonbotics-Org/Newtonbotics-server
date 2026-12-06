@@ -8,6 +8,49 @@ const NewsApplication = require('../models/NewsApplication');
 const User = require('../models/User');
 const { sendEmail } = require('../services/emailService');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
+const { pickFields } = require('../utils/pickFields');
+
+const NEWS_MUTABLE_FIELDS = [
+  'title',
+  'content',
+  'excerpt',
+  'categoryId',
+  'authorId',
+  'featuredImageUrl',
+  'tags',
+  'isFeatured',
+  'isPublished',
+  'publishedAt',
+];
+const NEWS_FEATURE_OPTIONS_FIELDS = ['showInNav', 'navLabel', 'navOrder'];
+const NEWS_APPLICATION_FIELDS = [
+  'isEnabled',
+  'type',
+  'requireLogin',
+  'formApplyStartDate',
+  'formApplyLastDate',
+  'maxApplicants',
+  'formLink',
+  'targetType',
+  'targetId',
+];
+
+const canViewUnpublishedNews = (user) => {
+  if (!user) return false;
+  const userPermissions = user.permissions || [];
+  return ['mentor', 'researcher', 'admin'].includes(user.role) || userPermissions.includes('system:admin');
+};
+
+const buildNewsPayload = (body, { allowApplication = true } = {}) => {
+  const payload = pickFields(body, NEWS_MUTABLE_FIELDS);
+  if (body.featureOptions && typeof body.featureOptions === 'object' && !Array.isArray(body.featureOptions)) {
+    payload.featureOptions = pickFields(body.featureOptions, NEWS_FEATURE_OPTIONS_FIELDS);
+  }
+  if (allowApplication && body.application && typeof body.application === 'object' && !Array.isArray(body.application)) {
+    payload.application = pickFields(body.application, NEWS_APPLICATION_FIELDS);
+  }
+  return payload;
+};
 
 // GET /api/news - List news articles
 router.get(
@@ -29,7 +72,11 @@ router.get(
     const { isPublished, isFeatured, showInNav, categoryId, q, limit = 20, skip = 0 } = req.query;
     
     const filter = {};
-    if (isPublished !== undefined) filter.isPublished = isPublished;
+    if (canViewUnpublishedNews(req.user)) {
+      if (isPublished !== undefined) filter.isPublished = isPublished;
+    } else {
+      filter.isPublished = true;
+    }
     if (isFeatured !== undefined) filter.isFeatured = isFeatured;
     if (showInNav !== undefined) filter['featureOptions.showInNav'] = showInNav;
     if (categoryId) filter.categoryId = categoryId;
@@ -116,12 +163,14 @@ router.post(
       }
     }
     
+    const newsData = buildNewsPayload(req.body, { allowApplication: true });
+
     // Set publishedAt if isPublished is true and publishedAt is not provided
-    if (req.body.isPublished && !req.body.publishedAt) {
-      req.body.publishedAt = new Date();
+    if (newsData.isPublished && !newsData.publishedAt) {
+      newsData.publishedAt = new Date();
     }
     
-    const created = await News.create(req.body);
+    const created = await News.create(newsData);
     res.status(201).json({ 
       success: true, 
       message: 'News article created successfully', 
@@ -152,7 +201,8 @@ router.post(
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
-    const created = await News.create(req.body);
+    const newsData = buildNewsPayload(req.body, { allowApplication: false });
+    const created = await News.create(newsData);
     res.status(201).json({ success: true, message: 'News created', data: { item: created } });
   })
 );
@@ -191,7 +241,9 @@ router.get(
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
     const item = await News.findById(req.params.id);
-    if (!item) throw notFoundErrorHandler('News');
+    if (!item || (!item.isPublished && !canViewUnpublishedNews(req.user))) {
+      throw notFoundErrorHandler('News');
+    }
     // Increment view count for published items (best-effort)
     if (item.isPublished) {
       News.findByIdAndUpdate(item._id, { $inc: { viewCount: 1 } }).catch(() => {});
@@ -215,7 +267,9 @@ router.post(
     if (!pErrors.isEmpty()) throw validationErrorHandler(pErrors);
 
     const news = await News.findById(req.params.id);
-    if (!news) throw notFoundErrorHandler('News');
+    if (!news || (!news.isPublished && !canViewUnpublishedNews(req.user))) {
+      throw notFoundErrorHandler('News');
+    }
 
     const cfg = news.application || {};
     if (!cfg.isEnabled) {
@@ -354,19 +408,21 @@ router.put(
       }
     }
     
+    const updateData = buildNewsPayload(req.body, { allowApplication: true });
+
     // Handle publishedAt logic
-    if (req.body.isPublished !== undefined) {
-      if (req.body.isPublished && !req.body.publishedAt && !existingNews.publishedAt) {
-        req.body.publishedAt = new Date();
-      } else if (!req.body.isPublished) {
-        req.body.publishedAt = null;
+    if (updateData.isPublished !== undefined) {
+      if (updateData.isPublished && !updateData.publishedAt && !existingNews.publishedAt) {
+        updateData.publishedAt = new Date();
+      } else if (!updateData.isPublished) {
+        updateData.publishedAt = null;
       }
     }
     
     // Update the news article
     const updated = await News.findByIdAndUpdate(
       req.params.id, 
-      req.body, 
+      updateData, 
       { 
         new: true,
         runValidators: true 
@@ -382,11 +438,36 @@ router.put(
 );
 
 // Mentor route for updating news articles (existing)
-router.put('/:id', verifyToken, requireMentor, [param('id').isString()], asyncHandler(async (req, res) => {
-  const updated = await News.findByIdAndUpdate(req.params.id, req.body, { new: true });
-  if (!updated) throw notFoundErrorHandler('News');
-  res.json({ success: true, message: 'News updated', data: { item: updated } });
-}));
+router.put(
+  '/:id',
+  verifyToken,
+  requireMentor,
+  [
+    param('id').isString(),
+    body('title').optional().isString().isLength({ min: 5, max: 255 }),
+    body('content').optional().isString().isLength({ min: 20, max: 10000 }),
+    body('excerpt').optional().isString().isLength({ max: 500 }),
+    body('categoryId').optional().isString(),
+    body('authorId').optional().isString(),
+    body('isPublished').optional().isBoolean().toBoolean(),
+    body('isFeatured').optional().isBoolean().toBoolean(),
+    body('publishedAt').optional().isISO8601(),
+    body('tags').optional().isArray(),
+    body('featuredImageUrl').optional().isString().isLength({ max: 500 }),
+    body('featureOptions').optional().isObject(),
+    body('featureOptions.showInNav').optional().isBoolean(),
+    body('featureOptions.navOrder').optional().isInt({ min: 0 }),
+    body('featureOptions.navLabel').optional().isString().isLength({ max: 50 }),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    const updateData = buildNewsPayload(req.body, { allowApplication: false });
+    const updated = await News.findByIdAndUpdate(req.params.id, updateData, { new: true, runValidators: true });
+    if (!updated) throw notFoundErrorHandler('News');
+    res.json({ success: true, message: 'News updated', data: { item: updated } });
+  })
+);
 
 router.delete('/:id', verifyToken, requireAdmin, [param('id').isString()], asyncHandler(async (req, res) => {
   const deleted = await News.findByIdAndDelete(req.params.id);
@@ -410,7 +491,9 @@ router.get(
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
 
     const news = await News.findById(req.params.id);
-    if (!news) throw notFoundErrorHandler('News');
+    if (!news || (!news.isPublished && !canViewUnpublishedNews(req.user))) {
+      throw notFoundErrorHandler('News');
+    }
 
     const limit = req.query.limit || 20;
     const skip = req.query.skip || 0;
@@ -456,7 +539,9 @@ router.get(
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
 
     const news = await News.findById(req.params.id);
-    if (!news) throw notFoundErrorHandler('News');
+    if (!news || (!news.isPublished && !canViewUnpublishedNews(req.user))) {
+      throw notFoundErrorHandler('News');
+    }
 
     if (!news.application.isEnabled) {
       return res.status(400).json({
@@ -518,7 +603,9 @@ router.put(
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
 
     const news = await News.findById(req.params.id);
-    if (!news) throw notFoundErrorHandler('News');
+    if (!news || (!news.isPublished && !canViewUnpublishedNews(req.user))) {
+      throw notFoundErrorHandler('News');
+    }
 
     const application = await NewsApplication.findById(req.params.applicationId);
     if (!application || application.newsId.toString() !== req.params.id) {

@@ -5,6 +5,19 @@ const { verifyToken, requireMentor } = require('../middleware/auth');
 const Resource = require('../models/Resource');
 const { RESOURCE_TYPES, RESOURCE_CATEGORIES } = require('../models/Resource');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
+const { pickFields } = require('../utils/pickFields');
+
+const RESOURCE_MUTABLE_FIELDS = [
+  'title',
+  'description',
+  'resourceType',
+  'category',
+  'externalUrl',
+  'fileUrl',
+  'thumbnailUrl',
+  'tags',
+  'isPublished',
+];
 
 router.get(
   '/categories',
@@ -132,8 +145,9 @@ router.post(
       });
     }
 
+    const resourceData = pickFields(req.body, RESOURCE_MUTABLE_FIELDS);
     const created = await Resource.create({
-      ...req.body,
+      ...resourceData,
       fileUrl: resolvedFileUrl,
       createdBy: req.user.id,
     });
@@ -163,7 +177,8 @@ router.put(
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
 
-    const item = await Resource.findByIdAndUpdate(req.params.id, req.body, {
+    const updateData = pickFields(req.body, RESOURCE_MUTABLE_FIELDS);
+    const item = await Resource.findByIdAndUpdate(req.params.id, updateData, {
       new: true,
       runValidators: true,
     }).populate('createdBy', 'firstName lastName role');

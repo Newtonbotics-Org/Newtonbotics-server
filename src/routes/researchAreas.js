@@ -4,6 +4,36 @@ const router = express.Router();
 const { optionalAuth, verifyToken, requireMentor, requireAdmin } = require('../middleware/auth');
 const ResearchArea = require('../models/ResearchArea');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
+const { pickFields } = require('../utils/pickFields');
+
+const RESEARCH_AREA_MUTABLE_FIELDS = [
+  'name',
+  'description',
+  'category',
+  'keywords',
+  'isActive',
+  'isFeatured',
+  'featuredImageUrl',
+  'color',
+  'order',
+  'projectCount',
+  'publicationCount',
+  'studentIds',
+  'focusAreas',
+  'requiredEquipment',
+  'requiredSkills',
+  'collaborationOpportunities',
+  'fundingInfo',
+];
+const RESEARCH_AREA_LINK_FIELDS = ['title', 'url', 'description'];
+
+const buildResearchAreaPayload = (body) => {
+  const payload = pickFields(body, RESEARCH_AREA_MUTABLE_FIELDS);
+  if (Array.isArray(body.externalLinks)) {
+    payload.externalLinks = body.externalLinks.map((link) => pickFields(link, RESEARCH_AREA_LINK_FIELDS));
+  }
+  return payload;
+};
 
 // GET /api/research-areas/categories - List all categories (public)
 // MUST be defined BEFORE /:id route to avoid route conflicts
@@ -168,7 +198,7 @@ router.post(
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
     
     // Prepare data for creation, ensuring studentIds is properly formatted
-    const researchAreaData = { ...req.body };
+    const researchAreaData = buildResearchAreaPayload(req.body);
     researchAreaData.createdBy = req.user.id;
     
     // Normalize studentIds if provided
@@ -201,7 +231,35 @@ router.put(
   '/:id',
   verifyToken,
   requireMentor,
-  [param('id').isString()],
+  [
+    param('id').isString(),
+    body('name').optional().isString().isLength({ min: 3, max: 200 }),
+    body('description').optional().isString().isLength({ min: 10, max: 2000 }),
+    body('category').optional().isString().isLength({ min: 2, max: 100 }),
+    body('keywords').optional().isArray(),
+    body('keywords.*').optional().isString().isLength({ max: 100 }),
+    body('isActive').optional().isBoolean(),
+    body('isFeatured').optional().isBoolean(),
+    body('featuredImageUrl').optional().isString().isLength({ max: 500 }),
+    body('color').optional().isString().isLength({ max: 7 }),
+    body('order').optional().isInt({ min: 0 }),
+    body('projectCount').optional().isInt({ min: 0 }),
+    body('publicationCount').optional().isInt({ min: 0 }),
+    body('focusAreas').optional().isArray(),
+    body('focusAreas.*').optional().isString().isLength({ max: 200 }),
+    body('requiredEquipment').optional().isArray(),
+    body('requiredEquipment.*').optional().isString().isLength({ max: 200 }),
+    body('requiredSkills').optional().isArray(),
+    body('requiredSkills.*').optional().isString().isLength({ max: 200 }),
+    body('collaborationOpportunities').optional().isString().isLength({ max: 1000 }),
+    body('fundingInfo').optional().isString().isLength({ max: 1000 }),
+    body('externalLinks').optional().isArray(),
+    body('externalLinks.*.title').optional().isString().trim().isLength({ min: 1, max: 100 }),
+    body('externalLinks.*.url').optional().isString().trim().isLength({ min: 1, max: 500 }).isURL(),
+    body('externalLinks.*.description').optional().isString().trim().isLength({ max: 500 }),
+    body('studentIds').optional().isArray(),
+    body('studentIds.*').optional().isString().trim().isLength({ min: 1, max: 50 }),
+  ],
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
@@ -210,8 +268,9 @@ router.put(
     const existing = await ResearchArea.findById(req.params.id);
     if (!existing) throw notFoundErrorHandler('Research Area');
     
-    // Update the existing document
-    Object.assign(existing, req.body);
+    // Update the existing document with allowlisted fields only
+    const updateData = buildResearchAreaPayload(req.body);
+    Object.assign(existing, updateData);
     existing.lastUpdatedBy = req.user.id;
     
     // Explicitly ensure studentIds are set if provided (even if empty array or null)

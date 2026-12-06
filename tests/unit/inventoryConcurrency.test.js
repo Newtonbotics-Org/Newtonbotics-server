@@ -145,11 +145,22 @@ function createAtomicEquipmentStore(initial) {
   return state;
 }
 
+const EQ_1 = '507f1f77bcf86cd799439101';
+const EQ_2 = '507f1f77bcf86cd799439102';
+const EQ_3 = '507f1f77bcf86cd799439103';
+const EQ_4 = '507f1f77bcf86cd799439104';
+const EQ_4B = '507f1f77bcf86cd799439105';
+const EQ_5 = '507f1f77bcf86cd799439106';
+const CHK_1 = '507f1f77bcf86cd799439201';
+const CHK_1B = '507f1f77bcf86cd799439202';
+const CHK_2 = '507f1f77bcf86cd799439203';
+const PROJ_1 = '507f1f77bcf86cd799439301';
+
 describe('Inventory checkout & return concurrency protection', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     User.findById.mockReturnValue(makeChain({ _id: '507f1f77bcf86cd799439011', firstName: 'Ada', lastName: 'Lovelace', email: 'ada@example.com' }));
-    Project.findById.mockReturnValue(makeChain({ _id: 'proj-1', title: 'Rover' }));
+    Project.findById.mockReturnValue(makeChain({ _id: PROJ_1, title: 'Rover' }));
     jest.spyOn(mongoose, 'startSession').mockResolvedValue({
       withTransaction: jest.fn(async (cb) => cb()),
       endSession: jest.fn(async () => undefined),
@@ -161,11 +172,11 @@ describe('Inventory checkout & return concurrency protection', () => {
   });
 
   test('normal checkout decrements stock and records project_use when projectId is supplied', async () => {
-    const state = createAtomicEquipmentStore({ _id: 'eq-1', currentQuantity: 10 });
+    const state = createAtomicEquipmentStore({ _id: EQ_1, currentQuantity: 10 });
     const res = await request(createApp())
-      .post('/api/inventory/equipment/eq-1/checkout')
+      .post(`/api/inventory/equipment/${EQ_1}/checkout`)
       .set('Authorization', 'Bearer token')
-      .send({ quantity: 3, projectId: 'proj-1' });
+      .send({ quantity: 3, projectId: PROJ_1 });
 
     expect(res.status).toBe(201);
     expect(res.body.data.checkout.status).toBe('project_use');
@@ -175,9 +186,9 @@ describe('Inventory checkout & return concurrency protection', () => {
   });
 
   test('rejects checkout with 400 when stock is insufficient without modifying stock', async () => {
-    const state = createAtomicEquipmentStore({ _id: 'eq-2', currentQuantity: 2 });
+    const state = createAtomicEquipmentStore({ _id: EQ_2, currentQuantity: 2 });
     const res = await request(createApp())
-      .post('/api/inventory/equipment/eq-2/checkout')
+      .post(`/api/inventory/equipment/${EQ_2}/checkout`)
       .set('Authorization', 'Bearer token')
       .send({ quantity: 5 });
 
@@ -188,12 +199,12 @@ describe('Inventory checkout & return concurrency protection', () => {
   });
 
   test('prevents concurrent checkout requests from exceeding available stock', async () => {
-    const state = createAtomicEquipmentStore({ _id: 'eq-3', currentQuantity: 4 });
+    const state = createAtomicEquipmentStore({ _id: EQ_3, currentQuantity: 4 });
     const app = createApp();
 
     const [resA, resB] = await Promise.all([
-      request(app).post('/api/inventory/equipment/eq-3/checkout').set('Authorization', 'Bearer token').send({ quantity: 3 }),
-      request(app).post('/api/inventory/equipment/eq-3/checkout').set('Authorization', 'Bearer token').send({ quantity: 3 }),
+      request(app).post(`/api/inventory/equipment/${EQ_3}/checkout`).set('Authorization', 'Bearer token').send({ quantity: 3 }),
+      request(app).post(`/api/inventory/equipment/${EQ_3}/checkout`).set('Authorization', 'Bearer token').send({ quantity: 3 }),
     ]);
 
     const statuses = [resA.status, resB.status].sort();
@@ -204,15 +215,15 @@ describe('Inventory checkout & return concurrency protection', () => {
 
   test('prevents concurrent full returns from double-crediting stock', async () => {
     const state = createAtomicEquipmentStore({
-      _id: 'eq-4',
+      _id: EQ_4,
       currentQuantity: 5,
-      checkouts: [{ _id: 'chk-1', userId: '507f1f77bcf86cd799439011', quantity: 3, status: 'checked_out' }],
+      checkouts: [{ _id: CHK_1, userId: '507f1f77bcf86cd799439011', quantity: 3, status: 'checked_out' }],
     });
     const app = createApp();
 
     const [resA, resB] = await Promise.all([
-      request(app).put('/api/inventory/equipment/eq-4/return').set('Authorization', 'Bearer token').send({ checkoutId: 'chk-1', quantity: 3 }),
-      request(app).put('/api/inventory/equipment/eq-4/return').set('Authorization', 'Bearer token').send({ checkoutId: 'chk-1', quantity: 3 }),
+      request(app).put(`/api/inventory/equipment/${EQ_4}/return`).set('Authorization', 'Bearer token').send({ checkoutId: CHK_1, quantity: 3 }),
+      request(app).put(`/api/inventory/equipment/${EQ_4}/return`).set('Authorization', 'Bearer token').send({ checkoutId: CHK_1, quantity: 3 }),
     ]);
 
     const statuses = [resA.status, resB.status].sort();
@@ -224,22 +235,22 @@ describe('Inventory checkout & return concurrency protection', () => {
 
   test('returns 409 conflict when two return requests read active checkout before atomic update', async () => {
     const state = createAtomicEquipmentStore({
-      _id: 'eq-4b',
+      _id: EQ_4B,
       currentQuantity: 5,
-      checkouts: [{ _id: 'chk-1b', userId: '507f1f77bcf86cd799439011', quantity: 3, status: 'checked_out' }],
+      checkouts: [{ _id: CHK_1B, userId: '507f1f77bcf86cd799439011', quantity: 3, status: 'checked_out' }],
     });
     // Force both findById calls to see the active snapshot simultaneously
     const snapshot = {
-      _id: 'eq-4b',
+      _id: EQ_4B,
       name: 'LiDAR Sensor',
       currentQuantity: 5,
-      checkouts: [{ _id: 'chk-1b', userId: '507f1f77bcf86cd799439011', quantity: 3, status: 'checked_out', toObject: () => ({ _id: 'chk-1b', quantity: 3, status: 'checked_out' }) }],
+      checkouts: [{ _id: CHK_1B, userId: '507f1f77bcf86cd799439011', quantity: 3, status: 'checked_out', toObject: () => ({ _id: CHK_1B, quantity: 3, status: 'checked_out' }) }],
     };
     Equipment.findById.mockResolvedValue(snapshot);
 
     const app = createApp();
-    const res1 = await request(app).put('/api/inventory/equipment/eq-4b/return').set('Authorization', 'Bearer token').send({ checkoutId: 'chk-1b', quantity: 3 });
-    const res2 = await request(app).put('/api/inventory/equipment/eq-4b/return').set('Authorization', 'Bearer token').send({ checkoutId: 'chk-1b', quantity: 3 });
+    const res1 = await request(app).put(`/api/inventory/equipment/${EQ_4B}/return`).set('Authorization', 'Bearer token').send({ checkoutId: CHK_1B, quantity: 3 });
+    const res2 = await request(app).put(`/api/inventory/equipment/${EQ_4B}/return`).set('Authorization', 'Bearer token').send({ checkoutId: CHK_1B, quantity: 3 });
 
     expect(res1.status).toBe(200);
     expect(res2.status).toBe(409);
@@ -248,15 +259,15 @@ describe('Inventory checkout & return concurrency protection', () => {
 
   test('prevents concurrent partial returns from double-crediting or duplicating remaining checkouts', async () => {
     const state = createAtomicEquipmentStore({
-      _id: 'eq-5',
+      _id: EQ_5,
       currentQuantity: 5,
-      checkouts: [{ _id: 'chk-2', userId: '507f1f77bcf86cd799439011', quantity: 4, status: 'project_use', projectId: 'proj-1' }],
+      checkouts: [{ _id: CHK_2, userId: '507f1f77bcf86cd799439011', quantity: 4, status: 'project_use', projectId: PROJ_1 }],
     });
     const app = createApp();
 
     const [resA, resB] = await Promise.all([
-      request(app).put('/api/inventory/equipment/eq-5/return').set('Authorization', 'Bearer token').send({ checkoutId: 'chk-2', quantity: 1 }),
-      request(app).put('/api/inventory/equipment/eq-5/return').set('Authorization', 'Bearer token').send({ checkoutId: 'chk-2', quantity: 1 }),
+      request(app).put(`/api/inventory/equipment/${EQ_5}/return`).set('Authorization', 'Bearer token').send({ checkoutId: CHK_2, quantity: 1 }),
+      request(app).put(`/api/inventory/equipment/${EQ_5}/return`).set('Authorization', 'Bearer token').send({ checkoutId: CHK_2, quantity: 1 }),
     ]);
 
     const statuses = [resA.status, resB.status].sort();

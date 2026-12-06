@@ -1,7 +1,7 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const { body, param, query, validationResult } = require('express-validator');
-const { optionalAuth, verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireStudent, requireProjectTeamMember, requireAdmin } = require('../middleware/auth');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
 const Project = require('../models/Project');
 const ProjectComponent = require('../models/ProjectComponent');
@@ -14,6 +14,11 @@ const checkValidation = (req) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) throw validationErrorHandler(errors);
 };
+const validateRequest = (req, res, next) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return next(validationErrorHandler(errors));
+  return next();
+};
 
 async function loadProject(projectId) {
   if (!objectId(projectId)) throw validationErrorHandler({ array: () => [{ msg: 'Invalid project ID' }] });
@@ -22,11 +27,9 @@ async function loadProject(projectId) {
   return project;
 }
 
-router.get('/:projectId/components', optionalAuth, [projectParam, query('q').optional().isString().isLength({ max: 100 }), query('category').optional().isString().isLength({ max: 100 }), query('limit').optional().isInt({ min: 1, max: 100 }).toInt(), query('skip').optional().isInt({ min: 0 }).toInt()], asyncHandler(async (req, res) => {
-  checkValidation(req);
-  await loadProject(req.params.projectId);
+router.get('/:projectId/components', verifyToken, requireStudent, projectParam, validateRequest, requireProjectTeamMember, [query('q').optional().isString().isLength({ max: 100 }), query('category').optional().isString().isLength({ max: 100 }), query('limit').optional().isInt({ min: 1, max: 100 }).toInt(), query('skip').optional().isInt({ min: 0 }).toInt()], validateRequest, asyncHandler(async (req, res) => {
   const { q, category, limit = 100, skip = 0 } = req.query;
-  const filter = { projectId: req.params.projectId, isDeleted: false };
+  const filter = { projectId: req.project._id, isDeleted: false };
   if (category) filter.category = category;
   if (q) filter.name = { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
   const [items, total] = await Promise.all([
@@ -51,10 +54,8 @@ router.post('/:projectId/components', verifyToken, requireAdmin, [projectParam, 
   res.status(201).json({ success: true, message: 'Project component created', data: { item: component } });
 }));
 
-router.get('/:projectId/components/:componentId', optionalAuth, [projectParam, componentParam], asyncHandler(async (req, res) => {
-  checkValidation(req);
-  await loadProject(req.params.projectId);
-  const item = await ProjectComponent.findOne({ _id: req.params.componentId, projectId: req.params.projectId, isDeleted: false });
+router.get('/:projectId/components/:componentId', verifyToken, requireStudent, projectParam, componentParam, validateRequest, requireProjectTeamMember, asyncHandler(async (req, res) => {
+  const item = await ProjectComponent.findOne({ _id: req.params.componentId, projectId: req.project._id, isDeleted: false });
   if (!item) throw notFoundErrorHandler('Project component');
   res.json({ success: true, data: { item } });
 }));

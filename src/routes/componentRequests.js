@@ -8,6 +8,22 @@ const Equipment = require('../models/Equipment');
 const InventoryTransfer = require('../models/InventoryTransfer');
 const Project = require('../models/Project');
 const ProjectComponent = require('../models/ProjectComponent');
+const { computeEquipmentStatus } = require('../utils/equipmentStatus');
+
+async function syncTransferredEquipmentStatus(equipmentDoc, session) {
+  if (!equipmentDoc) return;
+  const nextStatus = computeEquipmentStatus(
+    equipmentDoc.currentQuantity,
+    equipmentDoc.minQuantity,
+    equipmentDoc.status
+  );
+  if (nextStatus !== equipmentDoc.status) {
+    equipmentDoc.status = nextStatus;
+    if (typeof Equipment.updateOne === 'function') {
+      await Equipment.updateOne({ _id: equipmentDoc._id }, { $set: { status: nextStatus } }, { session });
+    }
+  }
+}
 
 const router = express.Router();
 const validId = (value) => mongoose.Types.ObjectId.isValid(value);
@@ -125,6 +141,7 @@ router.post('/manual-transfer', verifyToken, requireAdmin, [
         { new: true, session, runValidators: true },
       );
       if (!updatedEquipment) throw new ApiError(409, 'Insufficient General Lab stock for this transfer');
+      await syncTransferredEquipmentStatus(updatedEquipment, session);
 
       const nameKey = sourceEquipment.name.trim().toLowerCase();
       const audit = {
@@ -225,6 +242,7 @@ router.post('/:id/approve', verifyToken, [requestIdParam, body('reviewNotes').op
         { new: true, session, runValidators: true },
       );
       if (!updatedEquipment) throw new ApiError(409, 'Insufficient General Lab stock to approve this request');
+      await syncTransferredEquipmentStatus(updatedEquipment, session);
 
       const componentName = sourceEquipment.name;
       const nameKey = componentName.trim().toLowerCase();

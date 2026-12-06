@@ -1,9 +1,10 @@
 const express = require('express');
-const { query, validationResult } = require('express-validator');
+const { body, query, validationResult } = require('express-validator');
 const mongoose = require('mongoose');
 const router = express.Router();
 const { verifyToken, requireAdmin } = require('../middleware/auth');
 const { asyncHandler, validationErrorHandler } = require('../middleware/errorHandler');
+const { pickFields } = require('../utils/pickFields');
 
 // Import models
 const User = require('../models/User');
@@ -17,6 +18,20 @@ const ContactSubmission = require('../models/ContactSubmission');
 const NewsletterSubscription = require('../models/NewsletterSubscription');
 const Notification = require('../models/Notification');
 const NotificationSettings = require('../models/NotificationSettings');
+const AdminSettings = require('../models/AdminSettings');
+
+const PANEL_SECURITY_FIELDS = ['twoFactorEnabled', 'sessionTimeout', 'passwordExpiry', 'loginNotifications', 'apiKeyManagement'];
+const PANEL_INTEGRATIONS_FIELDS = ['cloudinaryEnabled', 'cloudinaryCloudName', 'emailService', 'analyticsEnabled', 'backupEnabled'];
+const PANEL_SYSTEM_FIELDS = ['maintenanceMode', 'debugMode', 'logLevel', 'cacheEnabled', 'apiRateLimit'];
+
+function formatPanelSettingsResponse(doc) {
+  const defaults = AdminSettings.DEFAULT_ADMIN_PANEL_SETTINGS;
+  return {
+    security: { ...defaults.security, ...pickFields(doc?.security?.toObject ? doc.security.toObject() : doc?.security, PANEL_SECURITY_FIELDS) },
+    integrations: { ...defaults.integrations, ...pickFields(doc?.integrations?.toObject ? doc.integrations.toObject() : doc?.integrations, PANEL_INTEGRATIONS_FIELDS) },
+    system: { ...defaults.system, ...pickFields(doc?.system?.toObject ? doc.system.toObject() : doc?.system, PANEL_SYSTEM_FIELDS) },
+  };
+}
 
 // @route   GET /api/admin/dashboard/summary
 // @desc    Get admin dashboard summary data
@@ -115,12 +130,25 @@ router.get('/summary', verifyToken, requireAdmin, [
     
     // Add chart data if requested
     if (includeCharts) {
+      const [
+        userGrowth,
+        projectActivity,
+        requestTrends,
+        equipmentUtilization,
+        notificationTrends,
+      ] = await Promise.all([
+        getUserGrowthChart(startDate, now),
+        getProjectActivityChart(startDate, now),
+        getRequestTrendsChart(startDate, now),
+        getEquipmentUtilizationChart(),
+        getNotificationTrendsChart(startDate, now),
+      ]);
       summary.charts = {
-        userGrowth: await getUserGrowthChart(startDate, now),
-        projectActivity: await getProjectActivityChart(startDate, now),
-        requestTrends: await getRequestTrendsChart(startDate, now),
-        equipmentUtilization: await getEquipmentUtilizationChart(),
-        notificationTrends: await getNotificationTrendsChart(startDate, now)
+        userGrowth,
+        projectActivity,
+        requestTrends,
+        equipmentUtilization,
+        notificationTrends,
       };
     }
     
@@ -251,6 +279,71 @@ router.put('/settings', verifyToken, requireAdmin, asyncHandler(async (req, res)
   });
 }));
 
+// @route   GET /api/admin/dashboard/panel-settings
+// @desc    Get global admin panel settings (security, integrations, system)
+// @access  Private (Admin)
+router.get('/panel-settings', verifyToken, requireAdmin, asyncHandler(async (req, res) => {
+  const doc = await AdminSettings.getOrCreateGlobalSettings();
+  res.json({
+    success: true,
+    data: formatPanelSettingsResponse(doc),
+  });
+}));
+
+// @route   PUT /api/admin/dashboard/panel-settings
+// @desc    Update global admin panel settings (security, integrations, system)
+// @access  Private (Admin)
+router.put(
+  '/panel-settings',
+  verifyToken,
+  requireAdmin,
+  [
+    body('security').optional().isObject(),
+    body('security.twoFactorEnabled').optional().isBoolean(),
+    body('security.sessionTimeout').optional().isInt({ min: 5, max: 1440 }),
+    body('security.passwordExpiry').optional().isInt({ min: 7, max: 3650 }),
+    body('security.loginNotifications').optional().isBoolean(),
+    body('security.apiKeyManagement').optional().isBoolean(),
+    body('integrations').optional().isObject(),
+    body('integrations.cloudinaryEnabled').optional().isBoolean(),
+    body('integrations.cloudinaryCloudName').optional().isString().trim().isLength({ max: 120 }),
+    body('integrations.emailService').optional().isIn(['smtp', 'sendgrid', 'ses']),
+    body('integrations.analyticsEnabled').optional().isBoolean(),
+    body('integrations.backupEnabled').optional().isBoolean(),
+    body('system').optional().isObject(),
+    body('system.maintenanceMode').optional().isBoolean(),
+    body('system.debugMode').optional().isBoolean(),
+    body('system.logLevel').optional().isIn(['error', 'warn', 'info', 'debug']),
+    body('system.cacheEnabled').optional().isBoolean(),
+    body('system.apiRateLimit').optional().isInt({ min: 10, max: 100000 }),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    const doc = await AdminSettings.getOrCreateGlobalSettings();
+    const current = formatPanelSettingsResponse(doc);
+
+    if (req.body.security) {
+      doc.security = { ...current.security, ...pickFields(req.body.security, PANEL_SECURITY_FIELDS) };
+    }
+    if (req.body.integrations) {
+      doc.integrations = { ...current.integrations, ...pickFields(req.body.integrations, PANEL_INTEGRATIONS_FIELDS) };
+    }
+    if (req.body.system) {
+      doc.system = { ...current.system, ...pickFields(req.body.system, PANEL_SYSTEM_FIELDS) };
+    }
+    doc.updatedBy = req.user.id;
+    await doc.save();
+
+    res.json({
+      success: true,
+      message: 'Settings saved successfully',
+      data: formatPanelSettingsResponse(doc),
+    });
+  })
+);
+
 // Helper functions for statistics
 async function getUserStatistics(startDate, endDate) {
   const [total, active, recent] = await Promise.all([
@@ -265,7 +358,7 @@ async function getUserStatistics(startDate, endDate) {
 async function getProjectStatistics(startDate, endDate) {
   const [total, active, recent, statusBreakdown] = await Promise.all([
     Project.countDocuments(),
-    Project.countDocuments({ status: { $in: ['active', 'in_progress'] } }),
+    Project.countDocuments({ status: 'ongoing' }),
     Project.countDocuments({ createdAt: { $gte: startDate, $lte: endDate } }),
     Project.aggregate([
       { $group: { _id: '$status', count: { $sum: 1 } } }
@@ -307,7 +400,7 @@ async function getWorkshopStatistics(startDate, endDate) {
 async function getEventStatistics(startDate, endDate) {
   const [total, upcoming, recent, statusBreakdown] = await Promise.all([
     Event.countDocuments(),
-    Event.countDocuments({ startDate: { $gte: new Date() } }),
+    Event.countDocuments({ startDate: { $gte: new Date() }, status: { $ne: 'cancelled' } }),
     Event.countDocuments({ createdAt: { $gte: startDate, $lte: endDate } }),
     Event.aggregate([
       { $group: { _id: '$status', count: { $sum: 1 } } }
@@ -438,12 +531,34 @@ async function getRequestTrendsChart(startDate, endDate) {
 async function getEquipmentUtilizationChart() {
   return await Equipment.aggregate([
     {
+      $lookup: {
+        from: 'equipmentcategories',
+        localField: 'categoryId',
+        foreignField: '_id',
+        as: 'categoryDoc',
+      },
+    },
+    {
+      $addFields: {
+        categoryName: {
+          $ifNull: [{ $arrayElemAt: ['$categoryDoc.name', 0] }, 'Uncategorized'],
+        },
+        isCurrentlyAvailable: {
+          $and: [
+            { $gt: ['$currentQuantity', 0] },
+            { $not: [{ $in: ['$status', ['maintenance', 'retired', 'out_of_stock']] }] },
+          ],
+        },
+      },
+    },
+    {
       $group: {
-        _id: '$category',
+        _id: '$categoryName',
         count: { $sum: 1 },
-        available: { $sum: { $cond: ['$isAvailable', 1, 0] } }
-      }
-    }
+        available: { $sum: { $cond: ['$isCurrentlyAvailable', 1, 0] } },
+      },
+    },
+    { $sort: { count: -1, _id: 1 } },
   ]);
 }
 

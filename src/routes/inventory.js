@@ -11,8 +11,29 @@ const {
   validationErrorHandler,
   notFoundErrorHandler,
   conflictErrorHandler,
+  authorizationErrorHandler,
 } = require('../middleware/errorHandler');
 const logger = require('../utils/logger');
+const { computeEquipmentStatus, MANUAL_EQUIPMENT_STATUSES } = require('../utils/equipmentStatus');
+
+async function syncEquipmentStatus(equipmentDoc, session) {
+  if (!equipmentDoc) return;
+  const nextStatus = computeEquipmentStatus(
+    equipmentDoc.currentQuantity,
+    equipmentDoc.minQuantity,
+    equipmentDoc.status
+  );
+  if (nextStatus !== equipmentDoc.status) {
+    equipmentDoc.status = nextStatus;
+    if (typeof Equipment.updateOne === 'function') {
+      await Equipment.updateOne(
+        { _id: equipmentDoc._id },
+        { $set: { status: nextStatus } },
+        session ? { session } : undefined
+      );
+    }
+  }
+}
 
 const equipmentFields = [
   'name', 'description', 'categoryId', 'modelNumber', 'serialNumber', 'manufacturer',
@@ -120,7 +141,9 @@ router.post(
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
     if (!(await EquipmentCategory.exists({ _id: req.body.categoryId }))) throw notFoundErrorHandler('Category');
-    const created = await Equipment.create(pickEquipmentFields(req.body));
+    const payload = pickEquipmentFields(req.body);
+    payload.status = computeEquipmentStatus(payload.currentQuantity, payload.minQuantity, payload.status);
+    const created = await Equipment.create(payload);
     res.status(201).json({ success: true, message: 'Equipment created', data: { item: created } });
   })
 );
@@ -136,6 +159,14 @@ router.put(
     const changes = pickEquipmentFields(req.body);
     if (!Object.keys(changes).length) return res.status(400).json({ success: false, message: 'At least one equipment field is required' });
     if (changes.categoryId && !(await EquipmentCategory.exists({ _id: changes.categoryId }))) throw notFoundErrorHandler('Category');
+    const existing = await Equipment.findById(req.params.id).select('currentQuantity minQuantity status');
+    if (!existing) throw notFoundErrorHandler('Equipment');
+    const nextQty = changes.currentQuantity !== undefined ? changes.currentQuantity : existing.currentQuantity;
+    const nextMinQty = changes.minQuantity !== undefined ? changes.minQuantity : existing.minQuantity;
+    const targetStatus = changes.status !== undefined ? changes.status : existing.status;
+    if (!MANUAL_EQUIPMENT_STATUSES.has(targetStatus)) {
+      changes.status = computeEquipmentStatus(nextQty, nextMinQty, targetStatus);
+    }
     const updated = await Equipment.findByIdAndUpdate(req.params.id, changes, { new: true, runValidators: true });
     if (!updated) throw notFoundErrorHandler('Equipment');
     res.json({ success: true, message: 'Equipment updated', data: { item: updated } });
@@ -156,28 +187,103 @@ router.delete(
   })
 );
 
+const canManageOtherCheckouts = (user) => {
+  if (!user) return false;
+  const userPermissions = user.permissions || [];
+  return (
+    user.role === 'admin' ||
+    userPermissions.includes('system:admin') ||
+    userPermissions.includes('manage:inventory') ||
+    (Array.isArray(user.subroles) && user.subroles.includes('inventory_manager'))
+  );
+};
+
+const isPositiveInteger = (value) => {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 1 || value > 100000) {
+      throw new Error('Quantity must be a positive integer between 1 and 100000');
+    }
+    return true;
+  }
+  if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 100000) {
+      return true;
+    }
+  }
+  throw new Error('Quantity must be a positive integer between 1 and 100000');
+};
+
+const getIdempotencyKey = (req) => {
+  const raw = req.get('Idempotency-Key') || req.body?.idempotencyKey;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 128) : null;
+};
+
 // POST /api/inventory/equipment/:id/checkout - Checkout equipment (team members+)
 router.post(
   '/equipment/:id/checkout',
   verifyToken,
   requireTeamMember,
   [
-    param('id').isString(),
-    body('quantity').isInt({ min: 1 }).toInt(),
-    body('userId').optional().isString(), // If admin/inventory manager checking out for someone else
+    param('id').isMongoId().withMessage('Invalid equipment ID'),
+    body('quantity').custom(isPositiveInteger).toInt(),
+    body('userId').optional().isMongoId().withMessage('Invalid user ID'), // If admin/inventory manager checking out for someone else
     body('expectedReturnDate').optional().isISO8601().toDate(),
-    body('projectId').optional().isString(), // If for a project
+    body('projectId').optional().isMongoId().withMessage('Invalid project ID'), // If for a project
     body('checkoutNotes').optional().isString().isLength({ max: 1000 }),
+    body('idempotencyKey').optional().isString().trim().isLength({ min: 1, max: 128 }),
   ],
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
 
-    const quantity = Math.max(1, Number(req.body.quantity || 1));
-    const checkoutUserId = req.body.userId || req.user.id; // Allow admins to checkout for others
+    const quantity = Number(req.body.quantity);
+    if (req.body.userId && String(req.body.userId) !== String(req.user.id) && !canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only admins or inventory managers can check out equipment for another user.');
+    }
+    const checkoutUserId = req.body.userId || req.user.id; // Allow admins/inventory managers to checkout for others
     const expectedReturnDate = req.body.expectedReturnDate ? new Date(req.body.expectedReturnDate) : null;
     const projectId = req.body.projectId || null;
     const checkoutNotes = req.body.checkoutNotes || null;
+    const idempotencyKey = getIdempotencyKey(req);
+
+    if (idempotencyKey && typeof Equipment.findOne === 'function') {
+      const duplicateEquipment = await Equipment.findOne({
+        _id: req.params.id,
+        'checkouts.idempotencyKey': idempotencyKey,
+      }).select('name currentQuantity checkouts');
+      if (duplicateEquipment) {
+        const existingCheckout = (duplicateEquipment.checkouts || []).find(
+          (c) => c.idempotencyKey === idempotencyKey
+        );
+        if (existingCheckout) {
+          return res.status(200).json({
+            success: true,
+            message: 'Equipment checkout already recorded',
+            data: {
+              checkout: {
+                id: existingCheckout._id,
+                userId: existingCheckout.userId,
+                userName: existingCheckout.userNameSnapshot,
+                quantity: existingCheckout.quantity,
+                checkoutDate: existingCheckout.checkoutDate,
+                expectedReturnDate: existingCheckout.expectedReturnDate,
+                projectId: existingCheckout.projectId,
+                projectName: existingCheckout.projectName,
+                status: existingCheckout.status,
+              },
+              equipment: {
+                id: duplicateEquipment._id,
+                name: duplicateEquipment.name,
+                currentQuantity: duplicateEquipment.currentQuantity,
+              },
+            },
+          });
+        }
+      }
+    }
 
     // Get user info for snapshot
     const User = require('../models/User');
@@ -206,11 +312,18 @@ router.post(
       projectName,
       userNameSnapshot: `${checkoutUser.firstName} ${checkoutUser.lastName}`.trim() || checkoutUser.email,
       checkedOutBy: req.user.id, // Track who processed the checkout
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    };
+
+    const checkoutUpdateFilter = {
+      _id: req.params.id,
+      currentQuantity: { $gte: quantity },
+      ...(idempotencyKey ? { 'checkouts.idempotencyKey': { $ne: idempotencyKey } } : {}),
     };
 
     // Atomically decrement stock only when sufficient quantity is available
     const updatedEquipment = await Equipment.findOneAndUpdate(
-      { _id: req.params.id, currentQuantity: { $gte: quantity } },
+      checkoutUpdateFilter,
       {
         $inc: { currentQuantity: -quantity },
         $push: { checkouts: checkoutData },
@@ -227,6 +340,8 @@ router.post(
         data: { available: existing.currentQuantity, requested: quantity }
       });
     }
+
+    await syncEquipmentStatus(updatedEquipment);
 
     // Send email notification
     try {
@@ -271,18 +386,65 @@ router.post(
   verifyToken,
   requireTeamMember,
   [
-    param('id').isString(),
-    body('quantity').optional().isInt({ min: 1 }).toInt(),
+    param('id').isMongoId().withMessage('Invalid equipment ID'),
+    body('quantity').optional().custom(isPositiveInteger).toInt(),
+    body('userId').optional().isMongoId().withMessage('Invalid user ID'),
     body('expectedReturnDate').optional().isISO8601().toDate(),
+    body('projectId').optional().isMongoId().withMessage('Invalid project ID'),
     body('notes').optional().isString().isLength({ max: 1000 }),
+    body('checkoutNotes').optional().isString().isLength({ max: 1000 }),
+    body('idempotencyKey').optional().isString().trim().isLength({ min: 1, max: 128 }),
   ],
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
 
-    const requested = Math.max(1, Number(req.body.quantity || 1));
+    const canActForOther = canManageOtherCheckouts(req.user);
+    const requested = req.body.quantity !== undefined ? Number(req.body.quantity) : 1;
+    const checkoutUserId = (canActForOther && req.body.userId) ? req.body.userId : req.user.id;
     const expectedReturnDate = req.body.expectedReturnDate || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    const userNameSnapshot = [req.user.firstName, req.user.lastName].filter(Boolean).join(' ') || req.user.email;
+    const projectId = req.body.projectId || null;
+    const checkoutNotes = req.body.checkoutNotes ?? req.body.notes ?? null;
+    const idempotencyKey = getIdempotencyKey(req);
+
+    if (idempotencyKey && typeof Equipment.findOne === 'function') {
+      const duplicateEquipment = await Equipment.findOne({
+        _id: req.params.id,
+        'checkouts.idempotencyKey': idempotencyKey,
+      }).select('currentQuantity checkouts');
+      if (duplicateEquipment) {
+        const existingCheckout = (duplicateEquipment.checkouts || []).find(
+          (c) => c.idempotencyKey === idempotencyKey
+        );
+        if (existingCheckout) {
+          return res.status(200).json({
+            success: true,
+            message: 'Urgent checkout already recorded',
+            data: {
+              currentQuantity: duplicateEquipment.currentQuantity,
+              requestedQuantity: existingCheckout.requestedQuantity ?? existingCheckout.quantity,
+              fulfilledQuantity: existingCheckout.fulfilledQuantity ?? existingCheckout.quantity,
+              overdrawnQuantity: existingCheckout.overdrawnQuantity ?? 0,
+            },
+          });
+        }
+      }
+    }
+
+    let userNameSnapshot = [req.user.firstName, req.user.lastName].filter(Boolean).join(' ') || req.user.email;
+    if (String(checkoutUserId) !== String(req.user.id)) {
+      const User = require('../models/User');
+      const targetUser = await User.findById(checkoutUserId).select('firstName lastName email');
+      if (!targetUser) throw notFoundErrorHandler('User');
+      userNameSnapshot = `${targetUser.firstName} ${targetUser.lastName}`.trim() || targetUser.email;
+    }
+
+    let projectName = null;
+    if (projectId) {
+      const Project = require('../models/Project');
+      const project = await Project.findById(projectId).select('title');
+      if (project) projectName = project.title;
+    }
 
     let updatedEquipment = null;
     let fulfilled = 0;
@@ -297,20 +459,28 @@ router.post(
       overdrawn = Math.max(0, requested - fulfilled);
 
       updatedEquipment = await Equipment.findOneAndUpdate(
-        { _id: req.params.id, currentQuantity: availableNow },
+        {
+          _id: req.params.id,
+          currentQuantity: availableNow,
+          ...(idempotencyKey ? { 'checkouts.idempotencyKey': { $ne: idempotencyKey } } : {}),
+        },
         {
           $inc: { currentQuantity: -fulfilled },
           $push: {
             checkouts: {
-              userId: req.user.id,
+              userId: checkoutUserId,
               quantity: requested,
               expectedReturnDate,
-              checkoutNotes: req.body.notes,
+              checkoutNotes,
+              status: projectId ? 'project_use' : 'checked_out',
+              ...(projectId ? { projectId, projectName } : {}),
               isUrgent: true,
               requestedQuantity: requested,
               fulfilledQuantity: fulfilled,
               overdrawnQuantity: overdrawn,
               userNameSnapshot,
+              checkedOutBy: req.user.id,
+              ...(idempotencyKey ? { idempotencyKey } : {}),
             },
           },
         },
@@ -323,6 +493,8 @@ router.post(
     if (!updatedEquipment) {
       throw conflictErrorHandler('Concurrent inventory update detected; please retry urgent checkout');
     }
+
+    await syncEquipmentStatus(updatedEquipment);
 
     res.status(201).json({
       success: true,
@@ -343,10 +515,10 @@ router.put(
   verifyToken,
   requireTeamMember,
   [
-    param('id').isString(),
-    body('checkoutId').optional().isString(),
+    param('id').isMongoId().withMessage('Invalid equipment ID'),
+    body('checkoutId').optional().isMongoId().withMessage('Invalid checkout ID'),
     body('returnNotes').optional().isString().isLength({ max: 1000 }),
-    body('quantity').optional().isInt({ min: 1 }).toInt(), // Allow partial returns
+    body('quantity').optional().custom(isPositiveInteger).toInt(), // Allow partial returns
   ],
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
@@ -379,16 +551,28 @@ router.put(
 
     const checkout = equipment.checkouts[checkoutIdx];
 
-    // Check if already returned
+    // Restrict returns to the checkout owner or authorized admin/inventory manager
+    const isCheckoutOwner = String(checkout.userId) === String(req.user.id);
+    if (!isCheckoutOwner && !canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. You can only return your own checkouts.');
+    }
+
+    // Check if already returned or not active
     if (checkout.status === 'returned') {
       return res.status(400).json({
         success: false,
         message: 'This checkout has already been returned',
       });
     }
+    if (!['checked_out', 'overdue', 'project_use'].includes(checkout.status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'This checkout is not active and cannot be returned',
+      });
+    }
 
     // Handle partial returns
-    const returnQuantity = req.body.quantity || checkout.quantity;
+    const returnQuantity = req.body.quantity !== undefined ? req.body.quantity : checkout.quantity;
     if (returnQuantity > checkout.quantity) {
       return res.status(400).json({
         success: false,
@@ -401,6 +585,14 @@ router.put(
     const targetCheckoutId = checkout._id;
     const actualReturnDate = new Date();
     const returnNotes = req.body.returnNotes || checkout.returnNotes;
+
+    // For urgent checkouts, only fulfilledQuantity was actually deducted from stock.
+    // Never credit overdrawn units back into currentQuantity.
+    const isUrgentCheckout = Boolean(checkout.isUrgent) || typeof checkout.fulfilledQuantity === 'number';
+    const availableFulfilled = isUrgentCheckout
+      ? Math.max(0, Math.min(originalQuantity, Number(checkout.fulfilledQuantity || 0)))
+      : originalQuantity;
+    const stockCredit = Math.min(returnQuantity, availableFulfilled);
 
     const activeCheckoutFilter = {
       _id: req.params.id,
@@ -417,10 +609,19 @@ router.put(
 
     if (returnQuantity < originalQuantity) {
       // Partial return requires updating the existing checkout element and pushing a new remaining record atomically
+      const remainingQuantity = originalQuantity - returnQuantity;
+      const checkoutObj = typeof checkout.toObject === 'function' ? checkout.toObject() : { ...checkout };
+      const remainingFulfilled = isUrgentCheckout ? Math.max(0, availableFulfilled - stockCredit) : undefined;
       const remainingCheckout = {
-        ...checkout.toObject(),
+        ...checkoutObj,
         _id: new mongoose.Types.ObjectId(),
-        quantity: originalQuantity - returnQuantity,
+        quantity: remainingQuantity,
+        ...(isUrgentCheckout
+          ? {
+              fulfilledQuantity: remainingFulfilled,
+              overdrawnQuantity: Math.max(0, remainingQuantity - remainingFulfilled),
+            }
+          : {}),
         status: originalStatus === 'project_use' ? 'project_use' : 'checked_out',
         actualReturnDate: undefined,
         returnNotes: undefined,
@@ -434,7 +635,7 @@ router.put(
             activeCheckoutFilter,
             {
               $inc: {
-                currentQuantity: returnQuantity,
+                currentQuantity: stockCredit,
                 'checkouts.$.quantity': -returnQuantity,
               },
               $set: {
@@ -456,6 +657,7 @@ router.put(
             { $push: { checkouts: remainingCheckout } },
             { new: true, session, runValidators: true }
           );
+          await syncEquipmentStatus(updatedEquipment, session);
         });
       } finally {
         await session.endSession();
@@ -465,7 +667,7 @@ router.put(
       updatedEquipment = await Equipment.findOneAndUpdate(
         activeCheckoutFilter,
         {
-          $inc: { currentQuantity: returnQuantity },
+          $inc: { currentQuantity: stockCredit },
           $set: {
             'checkouts.$.status': 'returned',
             'checkouts.$.actualReturnDate': actualReturnDate,
@@ -479,6 +681,8 @@ router.put(
       if (!updatedEquipment) {
         throw conflictErrorHandler('This checkout has already been returned or modified concurrently');
       }
+
+      await syncEquipmentStatus(updatedEquipment);
     }
 
     res.json({

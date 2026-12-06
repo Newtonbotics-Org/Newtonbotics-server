@@ -10,6 +10,12 @@ jest.mock('../../src/middleware/auth', () => ({
     req.user = { id: '507f1f77bcf86cd799439010', role: 'admin', permissions: [] };
     next();
   },
+  requireAdmin(req, res, next) {
+    if (req.user?.role !== 'admin') {
+      return res.status(403).json({ success: false, error: { message: 'Admin access required' } });
+    }
+    return next();
+  },
 }));
 
 jest.mock('../../src/models/ComponentRequest', () => ({

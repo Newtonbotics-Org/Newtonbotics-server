@@ -19,7 +19,7 @@ const workshopSchema = new mongoose.Schema(
     instructorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     category: { type: String, maxlength: 100, trim: true },
     level: { type: String, required: true, enum: ['beginner', 'intermediate', 'advanced'] },
-    maxParticipants: { type: Number, required: true, min: 1 },
+    maxParticipants: { type: Number, required: true, min: 1, max: 10000 },
     currentParticipants: { type: Number, default: 0, min: 0 },
     startDate: { type: Date, required: true },
     endDate: { type: Date, required: true },

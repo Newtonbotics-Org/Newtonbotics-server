@@ -4,7 +4,86 @@ const router = express.Router();
 const { optionalAuth, verifyToken, requireTeamMember, requireMentor, requireAdmin } = require('../middleware/auth');
 const Event = require('../models/Event');
 const News = require('../models/News');
-const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
+const {
+  asyncHandler,
+  validationErrorHandler,
+  notFoundErrorHandler,
+  authenticationErrorHandler,
+  authorizationErrorHandler,
+} = require('../middleware/errorHandler');
+const { pickFields } = require('../utils/pickFields');
+
+const isEventManagerSubrole = (user) =>
+  user?.role === 'team_member' &&
+  Array.isArray(user.subroles) &&
+  user.subroles.includes('event_manager');
+
+const isEventReviewer = (user) => {
+  if (!user) return false;
+  const userPermissions = user.permissions || [];
+  return (
+    ['mentor', 'researcher', 'admin'].includes(user.role) ||
+    userPermissions.includes('system:admin') ||
+    isEventManagerSubrole(user)
+  );
+};
+
+const requireEventManagerOrMentor = (req, _res, next) => {
+  if (!req.user) {
+    return next(authenticationErrorHandler());
+  }
+  if (!isEventReviewer(req.user)) {
+    return next(
+      authorizationErrorHandler(
+        'Access denied. Event manager, mentor, researcher, or admin privileges required.'
+      )
+    );
+  }
+  return next();
+};
+
+const serializeEvent = (item, includeRegistrations = false) => {
+  const obj = typeof item.toObject === 'function' ? item.toObject() : { ...item };
+  obj.startTime = item.startTime;
+  obj.endTime = item.endTime;
+  if (!includeRegistrations) {
+    delete obj.registrations;
+  }
+  return obj;
+};
+
+const EVENT_MUTABLE_FIELDS = [
+  'title',
+  'description',
+  'category',
+  'type',
+  'startDate',
+  'endDate',
+  'startTime',
+  'endTime',
+  'location',
+  'maxCapacity',
+  'registrationDeadline',
+  'isFeatured',
+  'imageUrl',
+  'organizerId',
+  'status',
+  'requiresRegistration',
+  'registrationFormLink',
+];
+const EVENT_FEATURE_OPTIONS_FIELDS = ['showInNav', 'navLabel', 'navOrder'];
+const EVENT_SAMPLE_LINK_FIELDS = ['label', 'url'];
+
+const buildEventPayload = (body) => {
+  const payload = pickFields(body, EVENT_MUTABLE_FIELDS);
+  if (body.featureOptions && typeof body.featureOptions === 'object' && !Array.isArray(body.featureOptions)) {
+    payload.featureOptions = pickFields(body.featureOptions, EVENT_FEATURE_OPTIONS_FIELDS);
+  }
+  if (Array.isArray(body.sampleLinks)) {
+    payload.sampleLinks = body.sampleLinks.map((link) => pickFields(link, EVENT_SAMPLE_LINK_FIELDS));
+  }
+  return payload;
+};
 
 // TODO: Implement events routes
 // - GET /api/events - List events
@@ -45,7 +124,8 @@ router.get(
         .populate('authorId', 'name email')
         .sort({ 'featureOptions.navOrder': 1, createdAt: -1 });
 
-      // Format events for navigation
+      // Format events for navigation (omit private registrations for public callers)
+      const includeRegistrations = isEventReviewer(req.user);
       const formattedEvents = events.map(event => ({
         id: event._id,
         type: 'event',
@@ -72,11 +152,15 @@ router.get(
         requiresRegistration: event.requiresRegistration,
         registrationFormLink: event.registrationFormLink,
         featureOptions: event.featureOptions,
-        registrations: event.registrations.map(reg => ({
-          userId: reg.userId,
-          registrationDate: reg.registrationDate,
-          attendanceStatus: reg.attendanceStatus
-        })),
+        ...(includeRegistrations
+          ? {
+              registrations: (event.registrations || []).map(reg => ({
+                userId: reg.userId,
+                registrationDate: reg.registrationDate,
+                attendanceStatus: reg.attendanceStatus
+              })),
+            }
+          : {}),
         createdAt: event.createdAt,
         updatedAt: event.updatedAt
       }));
@@ -172,9 +256,11 @@ router.get(
     if (isFeatured !== undefined) filter.isFeatured = isFeatured;
     if (requiresRegistration !== undefined) filter.requiresRegistration = requiresRegistration;
     if (showInNav !== undefined) filter['featureOptions.showInNav'] = showInNav;
-    if (q) filter.title = { $regex: q, $options: 'i' };
+    if (q) filter.title = { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+    const includeRegistrations = isEventReviewer(req.user);
+    const queryExec = Event.find(filter).limit(limit).skip(skip).sort({ startDate: 1 });
     const [items, total] = await Promise.all([
-      Event.find(filter).limit(limit).skip(skip).sort({ startDate: 1 }),
+      includeRegistrations ? queryExec : queryExec.select('-registrations'),
       Event.countDocuments(filter),
     ]);
     
@@ -199,7 +285,7 @@ router.get(
           await item.save();
         }
       }
-      return item;
+      return serializeEvent(item, includeRegistrations);
     }));
     
     res.json({ success: true, data: { items: updatedItems, pagination: { total, limit, skip, hasMore: total > skip + items.length } } });
@@ -344,7 +430,7 @@ router.post(
     }
     
     // Ensure time fields are explicitly set before creating
-    const eventData = { ...req.body };
+    const eventData = buildEventPayload(req.body);
     if (req.body.startTime !== undefined) {
       eventData.startTime = req.body.startTime || null;
     }
@@ -505,9 +591,9 @@ router.put('/:id', verifyToken, requireMentor, [
     });
   }
   
-  // Prepare update data, but exclude status unless it's being set to 'cancelled'
+  // Prepare update data from allowlisted fields, excluding status unless set to 'cancelled'
   // This ensures status is always calculated based on dates/times (unless cancelled)
-  const updateData = { ...req.body };
+  const updateData = buildEventPayload(req.body);
   const preserveCancelled = req.body.status === 'cancelled' || existing.status === 'cancelled';
   
   // If status is not being set to 'cancelled', don't include it in update
@@ -556,14 +642,143 @@ router.put('/:id', verifyToken, requireMentor, [
   res.json({ success: true, message: 'Event updated', data: { item: updatedObj } });
 }));
 
+router.patch(
+  '/:id/status',
+  verifyToken,
+  requireEventManagerOrMentor,
+  [
+    param('id').isMongoId().withMessage('Invalid event ID'),
+    body('status').isIn(['upcoming', 'ongoing', 'completed', 'cancelled']).withMessage('Invalid status'),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    const existing = await Event.findById(req.params.id);
+    if (!existing) throw notFoundErrorHandler('Event');
+
+    existing.status = req.body.status;
+    await existing.save();
+
+    res.json({
+      success: true,
+      message: 'Event status updated',
+      data: { item: serializeEvent(existing, true) },
+    });
+  })
+);
+
+router.post(
+  '/:id/feature',
+  verifyToken,
+  requireEventManagerOrMentor,
+  [
+    param('id').isMongoId().withMessage('Invalid event ID'),
+    body('isFeatured').optional().isBoolean().toBoolean(),
+    body('featureOptions').optional().isObject(),
+    body('featureOptions.showInNav').optional().isBoolean().toBoolean(),
+    body('featureOptions.navLabel').optional({ checkFalsy: true }).isString().trim().isLength({ min: 2, max: 50 }),
+    body('featureOptions.navOrder').optional().isInt({ min: 0 }).toInt(),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    if (req.body.isFeatured === undefined && req.body.featureOptions === undefined) {
+      return res.status(400).json({
+        success: false,
+        message: 'isFeatured or featureOptions is required',
+      });
+    }
+
+    const existing = await Event.findById(req.params.id);
+    if (!existing) throw notFoundErrorHandler('Event');
+
+    if (req.body.isFeatured !== undefined) {
+      existing.isFeatured = req.body.isFeatured;
+    }
+
+    if (req.body.featureOptions && typeof req.body.featureOptions === 'object' && !Array.isArray(req.body.featureOptions)) {
+      const nextFeatureOptions = {
+        ...(existing.featureOptions?.toObject ? existing.featureOptions.toObject() : existing.featureOptions || {}),
+        ...pickFields(req.body.featureOptions, EVENT_FEATURE_OPTIONS_FIELDS),
+      };
+      if (nextFeatureOptions.showInNav && !nextFeatureOptions.navLabel) {
+        return res.status(400).json({
+          success: false,
+          message: 'Navigation label is required when show in navigation is enabled',
+        });
+      }
+      existing.featureOptions = nextFeatureOptions;
+    }
+
+    await existing.save();
+
+    res.json({
+      success: true,
+      message: 'Event feature settings updated',
+      data: { item: serializeEvent(existing, true) },
+    });
+  })
+);
+
+router.get(
+  '/:id/registrations',
+  verifyToken,
+  requireEventManagerOrMentor,
+  [
+    param('id').isMongoId().withMessage('Invalid event ID'),
+    query('attendanceStatus').optional().isIn(['registered', 'attended', 'absent', 'cancelled']),
+    query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
+    query('skip').optional().isInt({ min: 0 }).toInt(),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    const event = await Event.findById(req.params.id)
+      .select('title maxCapacity currentRegistrations registrations')
+      .populate('registrations.userId', 'firstName lastName email role');
+    if (!event) throw notFoundErrorHandler('Event');
+
+    const { attendanceStatus, limit = 20, skip = 0 } = req.query;
+    let items = Array.isArray(event.registrations) ? event.registrations : [];
+    if (attendanceStatus) {
+      items = items.filter((r) => r.attendanceStatus === attendanceStatus);
+    }
+
+    const total = items.length;
+    const paginated = items.slice(skip, skip + limit);
+
+    res.json({
+      success: true,
+      data: {
+        eventId: event._id,
+        title: event.title,
+        currentRegistrations: event.currentRegistrations || 0,
+        maxCapacity: event.maxCapacity ?? null,
+        items: paginated,
+        pagination: {
+          total,
+          limit,
+          skip,
+          hasMore: total > skip + paginated.length,
+        },
+      },
+    });
+  })
+);
+
 router.delete('/:id', verifyToken, requireAdmin, [param('id').isString()], asyncHandler(async (req, res) => {
   const deleted = await Event.findByIdAndDelete(req.params.id);
   if (!deleted) throw notFoundErrorHandler('Event');
   res.json({ success: true, message: 'Event deleted' });
 }));
 
-router.get('/:id', [param('id').isString()], asyncHandler(async (req, res) => {
-  const item = await Event.findById(req.params.id);
+router.get('/:id', optionalAuth, [param('id').isString()], asyncHandler(async (req, res) => {
+  const includeRegistrations = isEventReviewer(req.user);
+  const queryExec = Event.findById(req.params.id);
+  const item = await (includeRegistrations ? queryExec : queryExec.select('-registrations'));
   if (!item) {
     return res.status(404).json({ 
       success: false, 
@@ -581,12 +796,7 @@ router.get('/:id', [param('id').isString()], asyncHandler(async (req, res) => {
     }
   }
   
-  // Convert to object and explicitly include time fields
-  const itemObj = item.toObject();
-  itemObj.startTime = item.startTime;
-  itemObj.endTime = item.endTime;
-  
-  res.json({ success: true, data: { item: itemObj } });
+  res.json({ success: true, data: { item: serializeEvent(item, includeRegistrations) } });
 }));
 
 module.exports = router;

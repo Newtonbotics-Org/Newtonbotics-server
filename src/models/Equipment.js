@@ -21,6 +21,7 @@ const checkoutSchema = new mongoose.Schema({
   // Checkout metadata
   checkedOutBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, // Admin/inventory manager who processed checkout
   returnedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, // Admin/inventory manager who processed return
+  idempotencyKey: { type: String, maxlength: 128, trim: true },
 });
 
 const equipmentSchema = new mongoose.Schema(
