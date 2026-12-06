@@ -6,8 +6,13 @@ beforeAll(async () => {
   process.env.NODE_ENV = 'test';
   process.env.REDIS_ENABLED = 'false';
   process.env.JWT_SECRET = 'test-secret';
-  // Use an in-memory or dummy Mongo for smoke tests if available; here rely on env MONGODB_URI
-  process.env.MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/newtonbotics_test';
+  // Use test MongoDB URI when NODE_ENV=test (database.js reads MONGODB_URI_TEST)
+  const testMongoUri =
+    process.env.MONGODB_URI_TEST ||
+    process.env.MONGODB_URI ||
+    'mongodb://127.0.0.1:27017/newtonbotics_test';
+  process.env.MONGODB_URI_TEST = testMongoUri;
+  process.env.MONGODB_URI = testMongoUri;
 
   app = require('../../src/server');
 });
