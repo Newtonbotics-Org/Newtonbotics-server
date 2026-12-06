@@ -1,13 +1,48 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
-const { optionalAuth, verifyToken, requireTeamMember, requireMentor, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireTeamMember, requireMentor, requireAdmin } = require('../middleware/auth');
 const ProjectRequest = require('../models/ProjectRequest');
 const Project = require('../models/Project');
 const { sendProjectRequestStatusEmail } = require('../services/emailService');
 const User = require('../models/User');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
 const { uploadProjectDocument } = require('../utils/upload');
+const { pickFields } = require('../utils/pickFields');
+
+const PROJECT_REQUEST_WRITABLE_FIELDS = [
+  'title',
+  'description',
+  'teamSize',
+  'estimatedDurationMonths',
+  'category',
+  'projectStatus',
+  'priority',
+  'difficulty',
+  'startDate',
+  'endDate',
+  'budget',
+  'budgetEstimate',
+  'estimatedHours',
+  'mentorId',
+  'imageUrl',
+  'videoUrl',
+  'githubUrl',
+  'documentationUrl',
+  'achievements',
+  'tags',
+  'teamMembers',
+  'projectRequirements',
+  'expectedOutcomes',
+  'equipmentNeeded',
+  'safetyConsiderations',
+];
+
+const PROJECT_REQUEST_ADMIN_WRITABLE_FIELDS = [
+  ...PROJECT_REQUEST_WRITABLE_FIELDS,
+  'status',
+  'reviewNotes',
+];
 
 const projectRequestFieldValidators = [
   body('title').optional().isString().isLength({ min: 5, max: 255 }),
@@ -85,9 +120,23 @@ const projectRequestCreateValidators = [
 // - GET /api/project-requests/audit-trails/all - Get all audit trails (admin only)
 // - GET /api/project-requests/deleted - Get all deleted project requests (admin only)
 
+const hasMentorOrAdminAccess = (user) => {
+  if (!user) return false;
+  const userPermissions = user.permissions || [];
+  return ['mentor', 'researcher', 'admin'].includes(user.role) || userPermissions.includes('system:admin');
+};
+
+const getRefId = (ref) => (ref && typeof ref === 'object' && ref._id ? ref._id : ref);
+
+const isProjectRequestOwner = (item, user) => {
+  if (!item || !user) return false;
+  const submittedById = getRefId(item.submittedBy);
+  return Boolean(submittedById && String(submittedById) === String(user.id));
+};
+
 router.get(
   '/',
-  optionalAuth,
+  verifyToken,
   [
     query('status').optional().isIn(['pending', 'under_review', 'approved', 'rejected', 'on_hold']),
     query('mentorId').optional().isString(),
@@ -99,10 +148,21 @@ router.get(
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
     const { status, mentorId, submittedBy, limit = 20, skip = 0 } = req.query;
+    const isMentorOrHigher = hasMentorOrAdminAccess(req.user);
+
+    if (!isMentorOrHigher && submittedBy && String(submittedBy) !== String(req.user.id)) {
+      throw authorizationErrorHandler('Access denied. You can only view your own project requests or need mentor+ privileges');
+    }
+
     const filter = { isDeleted: { $ne: true } }; // Exclude soft-deleted records
     if (status) filter.status = status;
     if (mentorId) filter.mentorId = mentorId;
-    if (submittedBy) filter.submittedBy = submittedBy;
+    if (isMentorOrHigher) {
+      if (submittedBy) filter.submittedBy = submittedBy;
+    } else {
+      filter.submittedBy = req.user.id;
+    }
+
     const [items, total] = await Promise.all([
       ProjectRequest.find(filter)
         .populate('submittedBy', 'firstName lastName email role')
@@ -220,20 +280,29 @@ router.get('/deleted', verifyToken, requireAdmin, [
   });
 }));
 
-router.get('/:id', [param('id').isString()], asyncHandler(async (req, res) => {
-  const item = await ProjectRequest.findById(req.params.id)
+router.get('/:id', verifyToken, [param('id').isMongoId().withMessage('Invalid project request ID')], asyncHandler(async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) throw validationErrorHandler(errors);
+  const item = await ProjectRequest.findOne({ _id: req.params.id, isDeleted: { $ne: true } })
     .populate('submittedBy', 'firstName lastName email role')
     .populate('mentorId', 'firstName lastName email role')
     .populate('teamLeaderId', 'firstName lastName email role')
     .populate('teamMembers.userId', 'firstName lastName email role');
-  if (!item) throw notFoundErrorHandler('ProjectRequest');
+  if (!item || item.isDeleted) throw notFoundErrorHandler('ProjectRequest');
+
+  if (!isProjectRequestOwner(item, req.user) && !hasMentorOrAdminAccess(req.user)) {
+    throw authorizationErrorHandler('Access denied. You can only view your own project requests or need mentor+ privileges');
+  }
+
   res.json({ success: true, data: { item } });
 }));
 
 // @route   GET /api/project-requests/:id/document
 // @desc    Download project request document
 // @access  Private (Owner, Mentor, or Admin)
-router.get('/:id/document', verifyToken, [param('id').isString()], asyncHandler(async (req, res) => {
+router.get('/:id/document', verifyToken, [param('id').isMongoId().withMessage('Invalid project request ID')], asyncHandler(async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) throw validationErrorHandler(errors);
   const projectRequest = await ProjectRequest.findById(req.params.id);
   if (!projectRequest) throw notFoundErrorHandler('ProjectRequest');
   
@@ -438,7 +507,7 @@ router.post(
 // @route   PUT /api/project-requests/:id
 // @desc    Update project request (owner or mentor+)
 // @access  Private (Owner or Mentor+)
-router.put('/:id', verifyToken, [param('id').isString()], 
+router.put('/:id', verifyToken, [param('id').isMongoId().withMessage('Invalid project request ID')], 
   (req, res, next) => {
     // Handle optional file upload
     uploadProjectDocument(req, res, (err) => {
@@ -488,15 +557,16 @@ router.put('/:id', verifyToken, [param('id').isString()],
     
     // Track changes for audit trail
     const changes = [];
-    const updateData = { ...req.body };
-    delete updateData.teamLeaderId;
-    delete updateData.submittedBy;
-    delete updateData.submittedAt;
+    if (!isAdmin && req.body.status !== undefined && req.body.status !== projectRequest.status) {
+      throw validationErrorHandler({
+        array: () => [{ msg: 'Only administrators can change project request status via update' }],
+      });
+    }
+    const allowedFields = isAdmin
+      ? PROJECT_REQUEST_ADMIN_WRITABLE_FIELDS
+      : PROJECT_REQUEST_WRITABLE_FIELDS;
+    const updateData = pickFields(req.body, allowedFields);
     updateData.teamLeaderId = projectRequest.submittedBy;
-    delete updateData.isPublic;
-    delete updateData.isFeatured;
-    delete updateData.projectId;
-    delete updateData.sourceProjectRequestId;
     
     // Handle document update - supports both Cloudinary (JSON) and local file upload
     if (req.file) {
@@ -653,7 +723,9 @@ router.put('/:id', verifyToken, [param('id').isString()],
   })
 );
 
-router.post('/:id/approve', verifyToken, requireMentor, asyncHandler(async (req, res) => {
+router.post('/:id/approve', verifyToken, requireMentor, [param('id').isMongoId().withMessage('Invalid project request ID')], asyncHandler(async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) throw validationErrorHandler(errors);
   const session = await ProjectRequest.startSession();
   let approvedRequest;
   let createdProject;
@@ -751,8 +823,18 @@ router.post('/:id/approve', verifyToken, requireMentor, asyncHandler(async (req,
   });
 }));
 
-router.post('/:id/reject', verifyToken, requireMentor, async (req, res) => {
-  const pr = await ProjectRequest.findById(req.params.id);
+router.post(
+  '/:id/reject',
+  verifyToken,
+  requireMentor,
+  [
+    param('id').isMongoId().withMessage('Invalid project request ID'),
+    body('reason').optional().isString().trim().isLength({ max: 1000 }),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    const pr = await ProjectRequest.findById(req.params.id);
   if (!pr) return res.status(404).json({ success: false, message: 'Request not found' });
   
   const oldStatus = pr.status;
@@ -774,12 +856,14 @@ router.post('/:id/reject', verifyToken, requireMentor, async (req, res) => {
     await sendProjectRequestStatusEmail({ request: pr.toObject(), newStatus: 'rejected', recipientEmail: submitter?.email });
   } catch (_) {}
   res.json({ success: true, message: 'Request rejected', data: { request: pr } });
-});
+}));
 
 // @route   DELETE /api/project-requests/:id
 // @desc    Delete project request (owner or admin)
 // @access  Private (Owner or Admin)
-router.delete('/:id', verifyToken, [param('id').isString()], asyncHandler(async (req, res) => {
+router.delete('/:id', verifyToken, [param('id').isMongoId().withMessage('Invalid project request ID')], asyncHandler(async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) throw validationErrorHandler(errors);
   const projectRequest = await ProjectRequest.findById(req.params.id);
   if (!projectRequest) throw notFoundErrorHandler('ProjectRequest');
   
@@ -822,7 +906,9 @@ router.delete('/:id', verifyToken, [param('id').isString()], asyncHandler(async 
 // @route   GET /api/project-requests/:id/audit-trail
 // @desc    Get audit trail for a specific project request
 // @access  Private (Owner or Admin)
-router.get('/:id/audit-trail', verifyToken, [param('id').isString()], asyncHandler(async (req, res) => {
+router.get('/:id/audit-trail', verifyToken, [param('id').isMongoId().withMessage('Invalid project request ID')], asyncHandler(async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) throw validationErrorHandler(errors);
   const projectRequest = await ProjectRequest.findById(req.params.id)
     .populate('auditTrail.performedBy', 'firstName lastName email role');
   

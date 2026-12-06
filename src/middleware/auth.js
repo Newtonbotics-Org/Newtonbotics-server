@@ -209,8 +209,8 @@ const requireAdmin = (req, res, next) => {
 // Mentor or higher access
 const requireMentor = requireRole('mentor', 'researcher', 'admin');
 
-// Team member or higher access (including students)
-const requireTeamMember = requireRole('student', 'team_member', 'mentor', 'researcher', 'admin');
+// Team member or higher access (excludes students and community users)
+const requireTeamMember = requireRole('team_member', 'mentor', 'researcher', 'admin');
 
 // Student or higher access
 const requireStudent = requireRole('student', 'team_member', 'mentor', 'researcher', 'admin');
@@ -271,8 +271,9 @@ const requireProjectTeamMember = asyncHandler(async (req, res, next) => {
     return next(notFoundErrorHandler('Project'));
   }
 
-  // Admin can access any project
-  if (req.user.role === 'admin') {
+  // Admin role or system:admin permission can access any project
+  const userPermissions = req.user.permissions || [];
+  if (req.user.role === 'admin' || userPermissions.includes('system:admin')) {
     req.project = project;
     return next();
   }
@@ -285,8 +286,8 @@ const requireProjectTeamMember = asyncHandler(async (req, res, next) => {
   }
 
   // Check if user is a team member
-  const isTeamMember = project.teamMembers.some(member => 
-    member.userId.toString() === req.user.id.toString()
+  const isTeamMember = (project.teamMembers || []).some(member => 
+    member.userId?.toString() === req.user.id.toString()
   );
 
   if (isTeamMember) {
@@ -345,14 +346,15 @@ const requireProjectLeaderAccess = asyncHandler(async (req, res, next) => {
   return next(authorizationErrorHandler('Access denied. You must be a team member and project leader, or a mentor/admin to manage this project'));
 });
 
-// Check if user is a project leader (any project) - for media management
+// Check if user is a project leader or owner for media management
 const requireProjectLeaderOrOwner = asyncHandler(async (req, res, next) => {
   if (!req.user) {
     return next(authenticationErrorHandler());
   }
 
-  // Admin can access anything
-  if (req.user.role === 'admin') {
+  // Admin role or system:admin permission can access anything
+  const userPermissions = req.user.permissions || [];
+  if (req.user.role === 'admin' || userPermissions.includes('system:admin')) {
     return next();
   }
 
@@ -361,21 +363,47 @@ const requireProjectLeaderOrOwner = asyncHandler(async (req, res, next) => {
     return next();
   }
 
-  // For media operations, check if user is the uploader
+  const Project = require('../models/Project');
+
+  // For media operations on an existing item, check media uploader or the media's associated project
   if (req.params.id) {
     const Media = require('../models/Media');
     const media = await Media.findById(req.params.id);
-    
-    if (media) {
-      // If user uploaded the media, allow access
-      if (media.uploadedBy?.toString() === req.user.id.toString()) {
+
+    if (!media) {
+      return next(notFoundErrorHandler('Media'));
+    }
+
+    if (media.uploadedBy?.toString() === req.user.id.toString()) {
+      return next();
+    }
+
+    if (media.projectId) {
+      const project = await Project.findById(media.projectId);
+      if (project && (
+        project.teamLeaderId?.toString() === req.user.id.toString() ||
+        project.mentorId?.toString() === req.user.id.toString()
+      )) {
         return next();
       }
     }
+
+    return next(authorizationErrorHandler('Access denied. You must be the media owner, associated project leader, mentor, or admin to manage this media'));
   }
 
-  // Check if user is a project leader of any project
-  const Project = require('../models/Project');
+  // For media creation with a projectId, verify leadership/mentorship of that specific project
+  if (req.body?.projectId) {
+    const project = await Project.findById(req.body.projectId);
+    if (project && (
+      project.teamLeaderId?.toString() === req.user.id.toString() ||
+      project.mentorId?.toString() === req.user.id.toString()
+    )) {
+      return next();
+    }
+    return next(authorizationErrorHandler('Access denied. You must be the project leader or mentor of the target project to manage its media'));
+  }
+
+  // For general upload permission / unattached media creation, check if user leads a project
   const isProjectLeader = await Project.findOne({
     teamLeaderId: req.user.id
   });

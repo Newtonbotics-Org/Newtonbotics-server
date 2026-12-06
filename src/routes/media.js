@@ -6,6 +6,22 @@ const Media = require('../models/Media');
 const MediaCategory = require('../models/MediaCategory');
 const MediaCollection = require('../models/MediaCollection');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
+const { pickFields } = require('../utils/pickFields');
+
+const MEDIA_MUTABLE_FIELDS = [
+  'title',
+  'description',
+  'fileUrl',
+  'thumbnailUrl',
+  'fileType',
+  'fileSize',
+  'dimensions',
+  'duration',
+  'categoryId',
+  'tags',
+  'isFeatured',
+  'labMembersOnly',
+];
 
 const applyLabMembersOnlyFilter = (filter, user) => {
   if (!isLabMember(user)) {
@@ -135,18 +151,45 @@ router.post(
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
-    // Ensure uploadedBy matches the authenticated user
-    const mediaData = { ...req.body, uploadedBy: req.user.id };
+    // Ensure uploadedBy matches the authenticated user and only allowlisted fields are stored
+    const mediaData = {
+      ...pickFields(req.body, MEDIA_MUTABLE_FIELDS),
+      uploadedBy: req.user.id,
+    };
     const created = await Media.create(mediaData);
     res.status(201).json({ success: true, message: 'Media created', data: { item: created } });
   })
 );
 
-router.put('/:id', verifyToken, requireProjectLeaderOrOwner, [param('id').isString()], asyncHandler(async (req, res) => {
-  const updated = await Media.findByIdAndUpdate(req.params.id, req.body, { new: true });
-  if (!updated) throw notFoundErrorHandler('Media');
-  res.json({ success: true, message: 'Media updated', data: { item: updated } });
-}));
+router.put(
+  '/:id',
+  verifyToken,
+  requireProjectLeaderOrOwner,
+  [
+    param('id').isString(),
+    body('title').optional().isString().isLength({ min: 2, max: 255 }),
+    body('description').optional().isString().isLength({ max: 2000 }),
+    body('fileUrl').optional().isString().isLength({ max: 500 }),
+    body('thumbnailUrl').optional().isString().isLength({ max: 500 }),
+    body('fileType').optional().isIn(['image', 'video', 'document', 'audio']),
+    body('fileSize').optional().isFloat({ min: 0 }),
+    body('dimensions').optional().isString().isLength({ max: 50 }),
+    body('duration').optional().isFloat({ min: 0 }),
+    body('categoryId').optional({ nullable: true }).isString(),
+    body('tags').optional().isArray(),
+    body('tags.*').optional().isString().isLength({ max: 100 }),
+    body('isFeatured').optional().isBoolean().toBoolean(),
+    body('labMembersOnly').optional().isBoolean().toBoolean(),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    const updateData = pickFields(req.body, MEDIA_MUTABLE_FIELDS);
+    const updated = await Media.findByIdAndUpdate(req.params.id, updateData, { new: true, runValidators: true });
+    if (!updated) throw notFoundErrorHandler('Media');
+    res.json({ success: true, message: 'Media updated', data: { item: updated } });
+  })
+);
 
 router.delete('/:id', verifyToken, requireProjectLeaderOrOwner, [param('id').isString()], asyncHandler(async (req, res) => {
   const deleted = await Media.findByIdAndDelete(req.params.id);

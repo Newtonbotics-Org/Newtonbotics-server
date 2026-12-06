@@ -14,6 +14,16 @@ const {
   requireAdmin 
 } = require('../middleware/auth');
 const logger = require('../utils/logger');
+const { pickFields } = require('../utils/pickFields');
+
+const SUBROLE_UPDATE_FIELDS = [
+  'displayName',
+  'description',
+  'category',
+  'permissions',
+  'priority',
+  'isActive',
+];
 
 const router = express.Router();
 
@@ -361,7 +371,7 @@ router.put('/:id', requireAdmin, updateSubroleValidation, asyncHandler(async (re
   }
 
   const { id } = req.params;
-  const updateData = { ...req.body };
+  const updateData = pickFields(req.body, SUBROLE_UPDATE_FIELDS);
 
   const subrole = await Subrole.findById(id);
   

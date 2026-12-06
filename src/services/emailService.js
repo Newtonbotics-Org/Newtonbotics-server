@@ -62,6 +62,10 @@ async function sendEmail({ to, subject, html, text }) {
       logger.error(`Brevo email failed: ${message}`, data);
       const error = new Error(`Email delivery failed: ${message}`);
       error.code = 'EMAIL_SEND_FAILED';
+      error.statusCode = response.status;
+      error.deliveryOutcome = response.status >= 500 || response.status === 408 || response.status === 429
+        ? 'uncertain'
+        : 'failed';
       throw error;
     }
 
@@ -71,6 +75,7 @@ async function sendEmail({ to, subject, html, text }) {
     if (err.code === 'EMAIL_SEND_FAILED') {
       throw err;
     }
+    err.deliveryOutcome = 'uncertain';
     logger.error('Brevo email request failed:', err);
     throw err;
   }
@@ -234,7 +239,37 @@ async function sendProjectRequestStatusEmail({ request, newStatus, recipientEmai
 module.exports.sendProjectStatusChangedEmail = sendProjectStatusChangedEmail;
 module.exports.sendProjectRequestStatusEmail = sendProjectRequestStatusEmail;
 
-async function sendNewsletterCampaign({ campaign, recipients, isTest = false }) {
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function withTimeout(promise, timeoutMs) {
+  if (!timeoutMs || timeoutMs <= 0) return promise;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      setTimeout(() => {
+        const err = new Error(`Email provider timed out after ${timeoutMs}ms`);
+        err.deliveryOutcome = 'uncertain';
+        reject(err);
+      }, timeoutMs);
+    }),
+  ]);
+}
+
+async function sendNewsletterCampaign({
+  campaign,
+  recipients,
+  isTest = false,
+  batchSize = 10,
+  batchDelayMs = process.env.NODE_ENV === 'test' ? 0 : 100,
+  emailTimeoutMs = 10000,
+}) {
   if (!campaign || !recipients || recipients.length === 0) {
     throw new Error('Campaign and recipients are required');
   }
@@ -242,31 +277,32 @@ async function sendNewsletterCampaign({ campaign, recipients, isTest = false }) 
   const results = {
     sent: 0,
     failed: 0,
+    uncertain: 0,
+    deliveredEmails: [],
+    failedEmails: [],
+    uncertainEmails: [],
     errors: [],
   };
 
-  const batchSize = 10;
+  const safeBatchSize = Math.max(1, Math.min(50, Number(batchSize) || 10));
   const batches = [];
 
-  for (let i = 0; i < recipients.length; i += batchSize) {
-    batches.push(recipients.slice(i, i + batchSize));
+  for (let i = 0; i < recipients.length; i += safeBatchSize) {
+    batches.push(recipients.slice(i, i + safeBatchSize));
   }
 
-  for (const batch of batches) {
+  for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+    const batch = batches[batchIndex];
     const batchPromises = batch.map(async (recipient) => {
       try {
-        let personalizedContent = campaign.content;
-        let personalizedSubject = campaign.subject;
-
-        if (recipient.firstName) {
-          personalizedContent = personalizedContent.replace(/{{firstName}}/g, recipient.firstName);
-          personalizedSubject = personalizedSubject.replace(/{{firstName}}/g, recipient.firstName);
-        }
-
-        if (recipient.lastName) {
-          personalizedContent = personalizedContent.replace(/{{lastName}}/g, recipient.lastName);
-          personalizedSubject = personalizedSubject.replace(/{{lastName}}/g, recipient.lastName);
-        }
+        const safeFirstName = escapeHtml(recipient.firstName || '');
+        const safeLastName = escapeHtml(recipient.lastName || '');
+        let personalizedContent = String(campaign.content || '')
+          .replace(/{{firstName}}/g, safeFirstName)
+          .replace(/{{lastName}}/g, safeLastName);
+        const personalizedSubject = String(campaign.subject || '')
+          .replace(/{{firstName}}/g, recipient.firstName || '')
+          .replace(/{{lastName}}/g, recipient.lastName || '');
 
         const unsubscribeLink = `${baseUrl}/newsletter/unsubscribe?email=${encodeURIComponent(recipient.email)}`;
         personalizedContent += `<br><br><hr><p style="font-size:12px; color:#666;"><a href="${unsubscribeLink}">Unsubscribe from this newsletter</a></p>`;
@@ -274,30 +310,49 @@ async function sendNewsletterCampaign({ campaign, recipients, isTest = false }) 
         const html = buildNewsletterHtml(campaign.title, personalizedContent, campaign.template);
         const text = stripHtml(personalizedContent);
 
-        await sendEmail({
-          to: recipient.email,
-          subject: isTest ? `[TEST] ${personalizedSubject}` : personalizedSubject,
-          html,
-          text,
-        });
+        await withTimeout(
+          sendEmail({
+            to: recipient.email,
+            subject: isTest ? `[TEST] ${personalizedSubject}` : personalizedSubject,
+            html,
+            text,
+          }),
+          emailTimeoutMs
+        );
 
-        results.sent++;
+        results.sent += 1;
+        results.deliveredEmails.push(String(recipient.email).toLowerCase());
         logger.info(`Newsletter sent to ${recipient.email}`, { campaignId: campaign._id, isTest });
       } catch (error) {
-        results.failed++;
-        results.errors.push({ email: recipient.email, error: error.message });
+        const outcome = error?.deliveryOutcome === 'failed' ? 'failed' : 'uncertain';
+        const normalizedEmail = String(recipient.email).toLowerCase();
+        if (outcome === 'uncertain') {
+          results.uncertain += 1;
+          results.uncertainEmails.push(normalizedEmail);
+        } else {
+          results.failed += 1;
+          results.failedEmails.push(normalizedEmail);
+        }
+        if (results.errors.length < 50) {
+          results.errors.push({
+            email: recipient.email,
+            error: error?.message || 'Delivery failed',
+            outcome,
+          });
+        }
         logger.error(`Failed to send newsletter to ${recipient.email}`, {
           campaignId: campaign._id,
-          error: error.message,
+          error: error?.message || 'Delivery failed',
+          outcome,
           isTest,
         });
       }
     });
 
-    await Promise.all(batchPromises);
+    await Promise.allSettled(batchPromises);
 
-    if (batches.indexOf(batch) < batches.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (batchDelayMs > 0 && batchIndex < batches.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, batchDelayMs));
     }
   }
 

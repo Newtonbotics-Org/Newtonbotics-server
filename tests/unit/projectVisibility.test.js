@@ -139,7 +139,7 @@ describe('Projects API visibility', () => {
     expect(Project.findByIdAndUpdate).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ isPublic: false, isFeatured: true }),
-      { new: true }
+      { new: true, runValidators: true }
     );
   });
 });

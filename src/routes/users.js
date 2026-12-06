@@ -28,6 +28,7 @@ const { compareTenureDates, tenureDateValidator } = require('../utils/tenureDate
 const { applyUserSearchFilter } = require('../utils/userSearch');
 
 const router = express.Router();
+const isSameId = (a, b) => Boolean(a && b && String(a) === String(b));
 
 // Apply authentication middleware to all routes except public endpoints we define explicitly
 router.use(verifyToken);
@@ -707,7 +708,7 @@ router.get('/:id', asyncHandler(async (req, res) => {
   const { id } = req.params;
 
   // Users can only view their own profile unless they're admin
-  if (id !== req.user.id && req.user.role !== 'admin') {
+  if (!isSameId(id, req.user?.id) && req.user?.role !== 'admin') {
     throw authorizationErrorHandler('Access denied. You can only view your own profile');
   }
 
@@ -851,6 +852,9 @@ router.put('/:id', requireAdmin, updateUserValidation, asyncHandler(async (req, 
     }
   }
 
+  // Capture previous role before mutating user
+  const previousRole = user.role;
+
   // Update user
   Object.assign(user, updateData);
   await user.save();
@@ -862,7 +866,7 @@ router.put('/:id', requireAdmin, updateUserValidation, asyncHandler(async (req, 
   });
 
   // Notify user if role changed
-  if (updateData.role && updateData.role !== user.role) {
+  if (updateData.role && updateData.role !== previousRole) {
     try {
       await sendRoleAssignedEmail({ email: user.email, fullName: `${user.firstName} ${user.lastName}`, role: updateData.role });
     } catch (_) {}
@@ -905,7 +909,7 @@ router.delete('/:id', requireAdmin, asyncHandler(async (req, res) => {
   const { id } = req.params;
 
   // Cannot delete self
-  if (id === req.user.id) {
+  if (isSameId(id, req.user?.id)) {
     throw new Error('Cannot delete your own account');
   }
 
@@ -1087,16 +1091,19 @@ router.put('/:id/subroles', requireAdmin, [
     throw notFoundErrorHandler('User');
   }
 
+  // Capture previous subroles before mutating user
+  const previousSubroles = Array.isArray(user.subroles) ? [...user.subroles] : [];
+
   // Update subroles
   user.subroles = subroles;
   await user.save();
 
-  // Log subrole update by admin
+  // Log subrole update by admin (without sensitive PII)
   logger.info(`User subroles updated by admin ${req.user.id}`, {
+    actorId: req.user.id,
     targetUserId: id,
-    targetUserEmail: user.email,
     newSubroles: subroles,
-    previousSubroles: user.subroles
+    previousSubroles
   });
 
   res.json({
@@ -1249,7 +1256,7 @@ router.get('/dashboard', asyncHandler(async (req, res) => {
 // @access  Private
 router.get('/:id/dashboard', asyncHandler(async (req, res) => {
   const { id } = req.params;
-  if (id !== req.user.id && req.user.role !== 'admin') {
+  if (!isSameId(id, req.user?.id) && req.user?.role !== 'admin') {
     throw authorizationErrorHandler('Access denied. You can only view your own dashboard');
   }
   const dashboard = await buildUserDashboard(id);

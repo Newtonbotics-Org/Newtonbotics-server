@@ -20,6 +20,27 @@ const Achievement = require('../models/Achievement');
 const ProjectRequest = require('../models/ProjectRequest');
 const { sendProjectCreatedNotification, sendProjectStatusChangedEmail } = require('../services/emailService');
 const logger = require('../utils/logger');
+const { pickFields } = require('../utils/pickFields');
+
+const PROJECT_UPDATE_FIELDS = [
+  'title',
+  'description',
+  'category',
+  'status',
+  'startDate',
+  'endDate',
+  'budget',
+  'mentorId',
+  'teamLeaderId',
+  'imageUrl',
+  'videoUrl',
+  'githubUrl',
+  'documentationUrl',
+  'achievements',
+  'tags',
+  'isPublic',
+  'isFeatured',
+];
 
 // Helpers
 const ensureObjectId = (id) => (mongoose.Types.ObjectId.isValid(id) ? new mongoose.Types.ObjectId(id) : null);
@@ -149,10 +170,11 @@ router.get(
   })
 );
 
-// POST /api/projects - create
+// POST /api/projects - create (mentors, researchers, or admins)
 router.post(
   '/',
   verifyToken,
+  requireMentor,
   [
     body('title').isString().isLength({ min: 5, max: 255 }),
     body('description').isString().isLength({ min: 20, max: 5000 }),
@@ -289,7 +311,7 @@ router.put(
     const objId = ensureObjectId(id);
     if (!objId) throw notFoundErrorHandler('Project');
 
-    const updateData = { ...req.body };
+    const updateData = pickFields(req.body, PROJECT_UPDATE_FIELDS);
     if (req.user.role !== 'admin' && (updateData.isPublic !== undefined || updateData.isFeatured !== undefined)) {
       throw authorizationErrorHandler('Only administrators can change project visibility or featured status.');
     }
@@ -333,7 +355,7 @@ router.put(
       updateData.teamLeaderId = normalizedLeaderId;
     }
 
-    const project = await Project.findByIdAndUpdate(objId, updateData, { new: true })
+    const project = await Project.findByIdAndUpdate(objId, updateData, { new: true, runValidators: true })
       .populate('mentorId', 'firstName lastName email role')
       .populate('teamLeaderId', 'firstName lastName email role')
       .populate('teamMembers.userId', 'firstName lastName email role profileImageUrl');
@@ -451,16 +473,16 @@ router.delete(
     const project = await Project.findById(objId);
     if (!project) throw notFoundErrorHandler('Project');
     
-    // Check permissions: admin, mentor, or project leader can delete
-    const isAdmin = req.user.role === 'admin';
-    const isMentor = ['mentor', 'researcher'].includes(req.user.role);
+    // Check permissions: admin, assigned project mentor, or project leader can delete
+    const isAdmin = req.user.role === 'admin' || (req.user.permissions || []).includes('system:admin');
+    const isMentor = ['mentor', 'researcher'].includes(req.user.role) && project.mentorId?.toString() === req.user.id.toString();
     const isProjectLeader = project.teamLeaderId?.toString() === req.user.id.toString();
     
     if (!isAdmin && !isMentor && !isProjectLeader) {
       return res.status(403).json({
         success: false,
         error: {
-          message: 'Access denied. Only project leaders, mentors, or admins can delete projects.',
+          message: 'Access denied. Only project leaders, assigned mentors, or admins can delete projects.',
           statusCode: 403
         }
       });

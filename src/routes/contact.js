@@ -1,26 +1,67 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const router = express.Router();
 const ContactSubmission = require('../models/ContactSubmission');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
 const { sendContactAcknowledgement, sendContactNotificationToAdmin } = require('../services/emailService');
 const logger = require('../utils/logger');
 
+const VALID_CONTACT_STATUSES = new Set(['new', 'in_progress', 'resolved', 'closed']);
+const VALID_CONTACT_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
+
 // POST /api/contact/submit - Submit contact form
 router.post('/submit', async (req, res) => {
   try {
-    const { name, email, subject, message, phone, category } = req.body;
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const { name, email, subject, message, phone, category } = body;
 
-    // Validation
-    if (!name || !email || !subject || !message) {
+    // Type and required field validation
+    if (
+      typeof name !== 'string' ||
+      typeof email !== 'string' ||
+      typeof subject !== 'string' ||
+      typeof message !== 'string' ||
+      !name.trim() ||
+      !email.trim() ||
+      !subject.trim() ||
+      !message.trim()
+    ) {
       return res.status(400).json({
         success: false,
         error: 'Missing required fields: name, email, subject, and message are required'
       });
     }
 
+    if (phone !== undefined && phone !== null && typeof phone !== 'string') {
+      return res.status(400).json({ success: false, error: 'Invalid phone format' });
+    }
+    if (category !== undefined && category !== null && typeof category !== 'string') {
+      return res.status(400).json({ success: false, error: 'Invalid category format' });
+    }
+
+    const trimmedName = name.trim();
+    const trimmedEmail = email.trim().toLowerCase();
+    const trimmedSubject = subject.trim();
+    const trimmedMessage = message.trim();
+    const trimmedPhone = typeof phone === 'string' && phone.trim() ? phone.trim() : undefined;
+    const trimmedCategory = typeof category === 'string' && category.trim() ? category.trim() : 'General';
+
+    if (trimmedName.length > 100 || trimmedEmail.length > 254 || trimmedSubject.length > 200) {
+      return res.status(400).json({
+        success: false,
+        error: 'Name, email, or subject exceeds maximum allowed length'
+      });
+    }
+    if (trimmedPhone && trimmedPhone.length > 30) {
+      return res.status(400).json({ success: false, error: 'Phone number exceeds maximum allowed length' });
+    }
+    if (trimmedCategory.length > 100) {
+      return res.status(400).json({ success: false, error: 'Category exceeds maximum allowed length' });
+    }
+
     // Email validation
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) {
+    if (!emailRegex.test(trimmedEmail)) {
       return res.status(400).json({
         success: false,
         error: 'Invalid email format'
@@ -28,7 +69,7 @@ router.post('/submit', async (req, res) => {
     }
 
     // Message length validation
-    if (message.length > 1000) {
+    if (trimmedMessage.length > 1000) {
       return res.status(400).json({
         success: false,
         error: 'Message too long. Maximum 1000 characters allowed.'
@@ -37,12 +78,12 @@ router.post('/submit', async (req, res) => {
 
     // Create contact submission
     const contactSubmission = new ContactSubmission({
-      name: name.trim(),
-      email: email.trim().toLowerCase(),
-      subject: subject.trim(),
-      message: message.trim(),
-      phone: phone ? phone.trim() : undefined,
-      department: category || 'General',
+      name: trimmedName,
+      email: trimmedEmail,
+      subject: trimmedSubject,
+      message: trimmedMessage,
+      phone: trimmedPhone,
+      department: trimmedCategory,
       status: 'new',
       priority: 'medium'
     });
@@ -99,17 +140,38 @@ router.use(verifyToken, requireAdmin);
 // GET /api/contact/submissions - List contact submissions (admin only)
 router.get('/submissions', async (req, res) => {
   try {
-    const { page = 1, limit = 20, status, priority, department } = req.query;
+    const { page = 1, limit = 20, status, priority, department, category, search } = req.query;
+    const parsedPage = Math.max(1, parseInt(page, 10) || 1);
+    const parsedLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
     
     const filter = {};
-    if (status) filter.status = status;
-    if (priority) filter.priority = priority;
-    if (department) filter.department = department;
+    if (status) {
+      if (!VALID_CONTACT_STATUSES.has(String(status))) {
+        return res.status(400).json({ success: false, error: 'Invalid status filter' });
+      }
+      filter.status = String(status);
+    }
+    if (priority) {
+      if (!VALID_CONTACT_PRIORITIES.has(String(priority))) {
+        return res.status(400).json({ success: false, error: 'Invalid priority filter' });
+      }
+      filter.priority = String(priority);
+    }
+    const deptValue = department || category;
+    if (deptValue && typeof deptValue === 'string') filter.department = deptValue.trim();
+    if (search && typeof search === 'string' && search.trim()) {
+      const escaped = search.trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      filter.$or = [
+        { name: { $regex: escaped, $options: 'i' } },
+        { email: { $regex: escaped, $options: 'i' } },
+        { subject: { $regex: escaped, $options: 'i' } },
+      ];
+    }
 
     const submissions = await ContactSubmission.find(filter)
       .sort({ createdAt: -1 })
-      .limit(parseInt(limit))
-      .skip((parseInt(page) - 1) * parseInt(limit))
+      .limit(parsedLimit)
+      .skip((parsedPage - 1) * parsedLimit)
       .populate('assignedTo', 'fullName email')
       .populate('respondedBy', 'fullName email');
 
@@ -120,10 +182,10 @@ router.get('/submissions', async (req, res) => {
       data: {
         submissions,
         pagination: {
-          page: parseInt(page),
-          limit: parseInt(limit),
+          page: parsedPage,
+          limit: parsedLimit,
           total,
-          pages: Math.ceil(total / parseInt(limit))
+          pages: Math.ceil(total / parsedLimit)
         }
       }
     });
@@ -141,6 +203,9 @@ router.get('/submissions', async (req, res) => {
 router.get('/submissions/:id', async (req, res) => {
   try {
     const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, error: 'Invalid submission ID' });
+    }
     
     const submission = await ContactSubmission.findById(id)
       .populate('assignedTo', 'fullName email')
@@ -171,16 +236,40 @@ router.get('/submissions/:id', async (req, res) => {
 router.put('/submissions/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, priority, assignedTo, response } = req.body;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, error: 'Invalid submission ID' });
+    }
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const { status, priority, assignedTo, response } = body;
 
     const updateData = {};
-    if (status) updateData.status = status;
-    if (priority) updateData.priority = priority;
-    if (assignedTo) updateData.assignedTo = assignedTo;
-    if (response) {
-      updateData.response = response;
-      updateData.respondedAt = new Date();
-      updateData.respondedBy = req.user.id || req.user._id;
+    if (status !== undefined) {
+      if (!VALID_CONTACT_STATUSES.has(String(status))) {
+        return res.status(400).json({ success: false, error: 'Invalid contact submission status' });
+      }
+      updateData.status = String(status);
+    }
+    if (priority !== undefined) {
+      if (!VALID_CONTACT_PRIORITIES.has(String(priority))) {
+        return res.status(400).json({ success: false, error: 'Invalid contact submission priority' });
+      }
+      updateData.priority = String(priority);
+    }
+    if (assignedTo !== undefined && assignedTo !== null && assignedTo !== '') {
+      if (!mongoose.isValidObjectId(assignedTo)) {
+        return res.status(400).json({ success: false, error: 'Invalid assignedTo user ID' });
+      }
+      updateData.assignedTo = assignedTo;
+    }
+    if (response !== undefined) {
+      if (typeof response !== 'string' || response.length > 2000) {
+        return res.status(400).json({ success: false, error: 'Response must be a string up to 2000 characters' });
+      }
+      if (response.trim()) {
+        updateData.response = response.trim();
+        updateData.respondedAt = new Date();
+        updateData.respondedBy = req.user.id || req.user._id;
+      }
     }
 
     const submission = await ContactSubmission.findByIdAndUpdate(
@@ -216,6 +305,9 @@ router.put('/submissions/:id', async (req, res) => {
 router.delete('/submissions/:id', async (req, res) => {
   try {
     const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, error: 'Invalid submission ID' });
+    }
     
     const submission = await ContactSubmission.findByIdAndDelete(id);
     

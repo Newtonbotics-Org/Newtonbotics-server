@@ -71,24 +71,41 @@ router.get(
   })
 );
 
-// DELETE /api/newsletter/unsubscribe
-router.delete(
-  '/unsubscribe',
-  [body('email').isEmail().normalizeEmail().isLength({ max: 255 })],
-  asyncHandler(async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) throw validationErrorHandler(errors);
-    const { email } = req.body;
-    const sub = await NewsletterSubscription.findOne({ email });
-    if (!sub || !sub.isActive) {
-      return res.json({ success: true, message: 'Already unsubscribed' });
-    }
+const handleUnsubscribe = asyncHandler(async (req, res) => {
+  const rawEmail = req.body?.email ?? req.query?.email;
+  req.body = { ...(req.body && typeof req.body === 'object' ? req.body : {}), email: rawEmail };
+  await body('email').isEmail().normalizeEmail().isLength({ max: 255 }).run(req);
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) throw validationErrorHandler(errors);
+  const { email } = req.body;
+  const sub = await NewsletterSubscription.findOne({ email });
+  const alreadyUnsubscribed = !sub || !sub.isActive;
+  if (!alreadyUnsubscribed) {
     sub.isActive = false;
     sub.unsubscribedAt = new Date();
     await sub.save();
-    res.json({ success: true, message: 'Unsubscribed successfully' });
-  })
-);
+  }
+
+  const message = alreadyUnsubscribed ? 'Already unsubscribed' : 'Unsubscribed successfully';
+  if (req.method === 'GET' && req.accepts(['html', 'json']) === 'html') {
+    const safeEmail = String(email).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[ch]));
+    return res.status(200).type('html').send(
+      `<!doctype html><html><body style="font-family:sans-serif;padding:2rem;max-width:520px;margin:auto;"><h1>${message}</h1><p>${safeEmail} will no longer receive NewtonBotics newsletter emails.</p></body></html>`
+    );
+  }
+  return res.json({ success: true, message });
+});
+
+// GET /api/newsletter/unsubscribe (direct browser link compatibility)
+router.get('/unsubscribe', handleUnsubscribe);
+
+// DELETE /api/newsletter/unsubscribe
+router.delete('/unsubscribe', handleUnsubscribe);
+
+// POST /api/newsletter/unsubscribe
+router.post('/unsubscribe', handleUnsubscribe);
 
 // ==================== ADMIN ROUTES ====================
 
@@ -848,9 +865,27 @@ router.post(
   })
 );
 
-// POST /api/newsletter/admin/campaigns/:id/send - Send newsletter campaign (Admin only)
+const SENDING_LEASE_MS = 5 * 60 * 1000;
+
+function getMeta(campaign, key) {
+  if (!campaign || !campaign.metadata) return undefined;
+  return typeof campaign.metadata.get === 'function'
+    ? campaign.metadata.get(key)
+    : campaign.metadata[key];
+}
+
+function setMeta(campaign, key, value) {
+  if (!campaign.metadata) campaign.metadata = new Map();
+  if (typeof campaign.metadata.set === 'function') {
+    campaign.metadata.set(key, value);
+  } else {
+    campaign.metadata[key] = value;
+  }
+}
+
+// POST /api/newsletter/admin/campaigns/:id/recover - Recover stale sending campaign (Admin only)
 router.post(
-  '/admin/campaigns/:id/send',
+  '/admin/campaigns/:id/recover',
   [param('id').isMongoId()],
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
@@ -859,74 +894,253 @@ router.post(
     const campaign = await NewsletterCampaign.findById(req.params.id);
     if (!campaign) throw notFoundErrorHandler('Newsletter campaign');
 
-    // Check if campaign can be sent
-    if (campaign.status === 'sent') {
+    if (campaign.status !== 'sending') {
       return res.status(400).json({
         success: false,
-        message: 'Campaign has already been sent'
+        message: `Only campaigns in 'sending' status can be recovered (current: ${campaign.status})`,
       });
     }
 
-    if (campaign.status === 'sending') {
-      return res.status(400).json({
+    const sendingStartedAtRaw = getMeta(campaign, 'sendingStartedAt');
+    const startedAtMs = sendingStartedAtRaw ? Date.parse(String(sendingStartedAtRaw)) : NaN;
+    const isStale = Number.isNaN(startedAtMs) || (Date.now() - startedAtMs) >= SENDING_LEASE_MS;
+    const forceRecover = req.body?.force === true;
+
+    if (!isStale && !forceRecover) {
+      return res.status(409).json({
         success: false,
-        message: 'Campaign is currently being sent'
+        message: 'Campaign is actively sending within lease window; wait for lease expiry or pass force: true',
       });
     }
 
-    // Get recipients
-    const recipients = await campaign.getRecipients();
-    
+    campaign.status = 'draft';
+    setMeta(campaign, 'recoveredAt', new Date().toISOString());
+    setMeta(campaign, 'recoveredBy', String(req.user.id));
+    setMeta(campaign, 'requiresManualReview', true);
+    await campaign.save();
+
+    return res.json({
+      success: true,
+      message: 'Stale campaign recovered to draft for manual review',
+      data: {
+        campaignId: campaign._id,
+        status: campaign.status,
+        requiresManualReview: true,
+      },
+    });
+  })
+);
+
+// POST /api/newsletter/admin/campaigns/:id/send - Send newsletter campaign (Admin only)
+router.post(
+  '/admin/campaigns/:id/send',
+  [param('id').isMongoId()],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    const idempotencyKey = typeof (req.get('Idempotency-Key') || req.body?.idempotencyKey) === 'string'
+      ? String(req.get('Idempotency-Key') || req.body?.idempotencyKey).trim().slice(0, 128)
+      : null;
+
+    if (idempotencyKey) {
+      const existingByKey = await NewsletterCampaign.findById(req.params.id);
+      if (!existingByKey) throw notFoundErrorHandler('Newsletter campaign');
+      const storedKey = getMeta(existingByKey, 'sendIdempotencyKey');
+      const storedOutcome = getMeta(existingByKey, 'sendIdempotencyOutcome');
+      if (storedKey === idempotencyKey) {
+        if (existingByKey.status === 'sending') {
+          return res.status(409).json({
+            success: false,
+            message: 'Campaign send with this Idempotency-Key is currently in progress',
+          });
+        }
+        if (existingByKey.status === 'sent' || storedOutcome === 'sent' || storedOutcome === 'partial') {
+          return res.json({
+            success: true,
+            message: 'Campaign was already sent',
+            data: {
+              campaignId: existingByKey._id,
+              status: existingByKey.status,
+              sendStats: existingByKey.sendStats,
+              uncertainCount: Number(getMeta(existingByKey, 'uncertainCount') || 0),
+              idempotent: true,
+            },
+          });
+        }
+        if (storedOutcome === 'failed' || storedOutcome === 'uncertain') {
+          return res.status(502).json({
+            success: false,
+            message: 'Previous send attempt with this Idempotency-Key did not complete; use a new Idempotency-Key to retry',
+            data: {
+              campaignId: existingByKey._id,
+              status: existingByKey.status,
+              uncertainCount: Number(getMeta(existingByKey, 'uncertainCount') || 0),
+              idempotent: true,
+            },
+          });
+        }
+      }
+    }
+
+    const attemptStartedAt = new Date().toISOString();
+    const campaign = await NewsletterCampaign.findOneAndUpdate(
+      { _id: req.params.id, status: { $in: ['draft', 'scheduled'] } },
+      {
+        $set: {
+          status: 'sending',
+          'metadata.sendingStartedAt': attemptStartedAt,
+          ...(idempotencyKey ? { 'metadata.sendIdempotencyKey': idempotencyKey } : {}),
+        },
+      },
+      { new: true }
+    );
+
+    if (!campaign) {
+      const existing = await NewsletterCampaign.findById(req.params.id);
+      if (!existing) throw notFoundErrorHandler('Newsletter campaign');
+      if (existing.status === 'sending') {
+        return res.status(409).json({
+          success: false,
+          message: 'Campaign is currently being sent'
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        message: existing.status === 'sent'
+          ? 'Campaign has already been sent'
+          : `Cannot send campaign with status: ${existing.status}`
+      });
+    }
+
+    let recipients = [];
+    try {
+      recipients = await campaign.getRecipients();
+    } catch (recipientError) {
+      campaign.status = 'draft';
+      await campaign.save();
+      throw recipientError;
+    }
+
     if (recipients.length === 0) {
+      campaign.status = 'draft';
+      await campaign.save();
       return res.status(400).json({
         success: false,
         message: 'No recipients found for this campaign'
       });
     }
 
-    // Update campaign status
-    campaign.status = 'sending';
-    campaign.sendStats.totalRecipients = recipients.length;
-    await campaign.save();
+    // Never resend to recipients already confirmed delivered or with uncertain delivery outcome
+    const priorDelivered = new Set(
+      (Array.isArray(getMeta(campaign, 'deliveredEmails')) ? getMeta(campaign, 'deliveredEmails') : [])
+        .map((e) => String(e).toLowerCase())
+    );
+    const priorUncertain = new Set(
+      (Array.isArray(getMeta(campaign, 'uncertainEmails')) ? getMeta(campaign, 'uncertainEmails') : [])
+        .map((e) => String(e).toLowerCase())
+    );
+    const eligibleRecipients = recipients.filter((r) => {
+      const email = String(r.email || '').toLowerCase();
+      return email && !priorDelivered.has(email) && !priorUncertain.has(email);
+    });
 
-    // Send newsletter in background
-    setImmediate(async () => {
-      try {
-        const results = await sendNewsletterCampaign({ campaign, recipients });
+    if (eligibleRecipients.length === 0) {
+      campaign.status = priorDelivered.size > 0 ? 'sent' : 'draft';
+      setMeta(campaign, 'requiresManualReview', priorUncertain.size > 0);
+      await campaign.save();
+      return res.status(400).json({
+        success: false,
+        message: 'All recipients have already been delivered or have uncertain delivery status requiring manual review',
+      });
+    }
 
-        // Update campaign with results
-        campaign.status = 'sent';
-        campaign.sendStats.sentCount = results.sent;
-        campaign.sendStats.failedCount = results.failed;
-        campaign.sentAt = new Date();
-        await campaign.save();
+    campaign.sendStats = {
+      ...(campaign.sendStats?.toObject ? campaign.sendStats.toObject() : (campaign.sendStats || {})),
+      totalRecipients: recipients.length,
+    };
 
-        logger.info(`Newsletter campaign sent by admin ${req.user.id}`, {
-          campaignId: campaign._id,
-          totalRecipients: recipients.length,
-          sent: results.sent,
-          failed: results.failed
-        });
-      } catch (error) {
-        // Update campaign status to failed
+    try {
+      const results = await sendNewsletterCampaign({ campaign, recipients: eligibleRecipients });
+
+      const combinedDelivered = Array.from(new Set([...priorDelivered, ...(results.deliveredEmails || [])]));
+      const combinedUncertain = Array.from(new Set([...priorUncertain, ...(results.uncertainEmails || [])]));
+
+      campaign.sendStats.sentCount = combinedDelivered.length;
+      campaign.sendStats.failedCount = results.failed;
+      setMeta(campaign, 'lastSendAttemptAt', new Date().toISOString());
+      setMeta(campaign, 'uncertainCount', combinedUncertain.length);
+      setMeta(campaign, 'deliveredEmails', combinedDelivered);
+      setMeta(campaign, 'uncertainEmails', combinedUncertain);
+      setMeta(campaign, 'deliveryErrors', results.errors.slice(0, 50));
+      setMeta(campaign, 'requiresManualReview', combinedUncertain.length > 0);
+      if (idempotencyKey) setMeta(campaign, 'sendIdempotencyKey', idempotencyKey);
+
+      if (results.sent === 0 && (results.failed > 0 || results.uncertain > 0)) {
+        const outcome = results.uncertain > 0 ? 'uncertain' : 'failed';
+        setMeta(campaign, 'sendIdempotencyOutcome', outcome);
         campaign.status = 'draft';
         await campaign.save();
-
-        logger.error(`Newsletter campaign failed for ${campaign._id}`, {
-          error: error.message
+        return res.status(502).json({
+          success: false,
+          message: results.uncertain > 0
+            ? 'Newsletter delivery encountered uncertain provider outcomes; manual review required before retrying'
+            : 'Failed to deliver newsletter to all recipients',
+          data: {
+            campaignId: campaign._id,
+            status: campaign.status,
+            totalRecipients: recipients.length,
+            sentCount: combinedDelivered.length,
+            failedCount: results.failed,
+            uncertainCount: combinedUncertain.length,
+          },
         });
       }
-    });
 
-    res.json({
-      success: true,
-      message: 'Newsletter campaign is being sent',
-      data: {
+      const hasPartial = results.failed > 0 || combinedUncertain.length > 0;
+      setMeta(campaign, 'sendIdempotencyOutcome', hasPartial ? 'partial' : 'sent');
+      campaign.status = 'sent';
+      campaign.sentAt = new Date();
+      await campaign.save();
+
+      logger.info(`Newsletter campaign sent by admin ${req.user.id}`, {
         campaignId: campaign._id,
         totalRecipients: recipients.length,
-        status: 'sending'
-      }
-    });
+        sent: combinedDelivered.length,
+        failed: results.failed,
+        uncertain: combinedUncertain.length,
+      });
+
+      return res.json({
+        success: true,
+        message: hasPartial
+          ? `Newsletter sent to ${combinedDelivered.length} of ${recipients.length} recipients (${results.failed} failed, ${combinedUncertain.length} uncertain)`
+          : 'Newsletter campaign sent successfully',
+        data: {
+          campaignId: campaign._id,
+          totalRecipients: recipients.length,
+          sentCount: combinedDelivered.length,
+          failedCount: results.failed,
+          uncertainCount: combinedUncertain.length,
+          partialFailure: hasPartial,
+          status: 'sent'
+        }
+      });
+    } catch (error) {
+      setMeta(campaign, 'sendIdempotencyOutcome', 'uncertain');
+      setMeta(campaign, 'requiresManualReview', true);
+      campaign.status = 'draft';
+      await campaign.save();
+
+      logger.error(`Newsletter campaign failed for ${campaign._id}`, {
+        error: error.message
+      });
+
+      return res.status(502).json({
+        success: false,
+        message: 'Failed to send newsletter campaign'
+      });
+    }
   })
 );
 
