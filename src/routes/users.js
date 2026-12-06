@@ -11,8 +11,6 @@ const {
 } = require('../middleware/errorHandler');
 const { 
   verifyToken, 
-  requireRole, 
-  requirePermission,
   requireAdmin 
 } = require('../middleware/auth');
 const logger = require('../utils/logger');
@@ -34,67 +32,6 @@ const isSameId = (a, b) => Boolean(a && b && String(a) === String(b));
 router.use(verifyToken);
 
 // Validation rules
-const createUserValidation = [
-  body('email')
-    .isEmail()
-    .normalizeEmail()
-    .withMessage('Please provide a valid email address')
-    .isLength({ max: 255 })
-    .withMessage('Email cannot exceed 255 characters'),
-  
-  body('password')
-    .isLength({ min: 8 })
-    .withMessage('Password must be at least 8 characters long')
-    .matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]/)
-    .withMessage('Password must contain at least one uppercase letter, one lowercase letter, one number, and one special character'),
-  
-  body('firstName')
-    .trim()
-    .isLength({ min: 2, max: 100 })
-    .withMessage('First name must be between 2 and 100 characters')
-    .matches(/^[a-zA-Z\s\-']+$/)
-    .withMessage('First name can only contain letters, spaces, hyphens, and apostrophes'),
-  
-  body('lastName')
-    .trim()
-    .isLength({ min: 2, max: 100 })
-    .withMessage('Last name must be between 2 and 100 characters')
-    .matches(/^[a-zA-Z\s\-']+$/)
-    .withMessage('Last name can only contain letters, spaces, hyphens, and apostrophes'),
-  
-  body('role')
-    .isIn(['student', 'team_member', 'mentor', 'researcher', 'community'])
-    .withMessage('Invalid role specified'),
-  
-  body('studentId')
-    .optional()
-    .trim()
-    .isLength({ max: 50 })
-    .withMessage('Student ID cannot exceed 50 characters'),
-  
-  body('department')
-    .optional()
-    .trim()
-    .isLength({ max: 100 })
-    .withMessage('Department cannot exceed 100 characters'),
-  
-  body('yearOfStudy')
-    .optional()
-    .isInt({ min: 1, max: 8 })
-    .withMessage('Year of study must be between 1 and 8'),
-
-  body('academicStartYear')
-    .optional()
-    .isInt({ min: 2000, max: 2100 })
-    .withMessage('Academic start year must be between 2000 and 2100'),
-  
-  body('phone')
-    .optional()
-    .trim()
-    .matches(/^[\+]?[1-9][\d]{0,15}$/)
-    .withMessage('Please provide a valid phone number'),
-];
-
 const EDITABLE_PROFILE_FIELDS = [
   'firstName',
   'lastName',
@@ -161,7 +98,7 @@ const commonProfileValidation = [
   body('phone')
     .optional()
     .trim()
-    .matches(/^[\+]?[1-9][\d]{0,15}$/)
+    .matches(/^[+]?[1-9][\d]{0,15}$/)
     .withMessage('Please provide a valid phone number'),
   
   body('bio')
@@ -869,7 +806,9 @@ router.put('/:id', requireAdmin, updateUserValidation, asyncHandler(async (req, 
   if (updateData.role && updateData.role !== previousRole) {
     try {
       await sendRoleAssignedEmail({ email: user.email, fullName: `${user.firstName} ${user.lastName}`, role: updateData.role });
-    } catch (_) {}
+    } catch (_) {
+      /* best-effort role assigned email */
+    }
   }
 
   res.json({

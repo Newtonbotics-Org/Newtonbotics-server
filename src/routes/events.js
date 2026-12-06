@@ -1,7 +1,7 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
-const { optionalAuth, verifyToken, requireTeamMember, requireMentor, requireAdmin } = require('../middleware/auth');
+const { optionalAuth, verifyToken, requireMentor, requireAdmin } = require('../middleware/auth');
 const Event = require('../models/Event');
 const News = require('../models/News');
 const {

@@ -462,7 +462,7 @@ const authRateLimit = require('express-rate-limit')({
   standardHeaders: true,
   legacyHeaders: false,
   // Skip rate limiting if disabled via environment variable
-  skip: (req) => process.env.DISABLE_AUTH_RATE_LIMIT === 'true',
+  skip: (_req) => process.env.DISABLE_AUTH_RATE_LIMIT === 'true',
 });
 
 module.exports = {

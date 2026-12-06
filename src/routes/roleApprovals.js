@@ -1,5 +1,5 @@
 const express = require('express');
-const { body, param, validationResult } = require('express-validator');
+const { body, validationResult } = require('express-validator');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
 const RoleApproval = require('../models/RoleApproval');

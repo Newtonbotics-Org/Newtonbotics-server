@@ -5,9 +5,7 @@ const router = express.Router();
 const {
   optionalAuth,
   verifyToken,
-  requireTeamMember,
   requireMentor,
-  requireAdmin,
   requireProjectTeamMember,
   requireProjectLeaderAccess,
 } = require('../middleware/auth');
@@ -273,7 +271,11 @@ router.post(
 
     // Notify mentor and team leader if emails exist
     const recipients = [populated?.mentorId?.email, populated?.teamLeaderId?.email].filter(Boolean);
-    try { await sendProjectCreatedNotification({ project: populated.toObject(), recipients }); } catch (_) {}
+    try {
+      await sendProjectCreatedNotification({ project: populated.toObject(), recipients });
+    } catch (_) {
+      /* best-effort project creation email */
+    }
 
     res.status(201).json({ success: true, message: 'Project created', data: { project: populated } });
   })
@@ -362,7 +364,11 @@ router.put(
     if (!project) throw notFoundErrorHandler('Project');
     if (before && updateData.status && before.status !== updateData.status) {
       const recipients = [project?.mentorId?.email, project?.teamLeaderId?.email].filter(Boolean);
-      try { await sendProjectStatusChangedEmail({ project: project.toObject(), oldStatus: before.status, newStatus: updateData.status, recipients }); } catch (_) {}
+      try {
+        await sendProjectStatusChangedEmail({ project: project.toObject(), oldStatus: before.status, newStatus: updateData.status, recipients });
+      } catch (_) {
+        /* best-effort project status email */
+      }
     }
     if (teamLeaderChanged) {
       logger.info('Project team leader updated', {

@@ -1,7 +1,6 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { getRedisClient } = require('../config/redis');
 const logger = require('../utils/logger');
 
 const userSchema = new mongoose.Schema({
@@ -27,7 +26,7 @@ const userSchema = new mongoose.Schema({
     required: [true, 'First name is required'],
     trim: true,
     maxlength: [100, 'First name cannot exceed 100 characters'],
-    match: [/^[a-zA-Z\s\-'\.]+$/, 'First name can only contain letters, spaces, hyphens, apostrophes, and periods']
+    match: [/^[a-zA-Z\s\-'.]+$/, 'First name can only contain letters, spaces, hyphens, apostrophes, and periods']
   },
   lastName: {
     type: String,
@@ -121,7 +120,7 @@ const userSchema = new mongoose.Schema({
     type: String,
     trim: true,
     maxlength: [20, 'Phone number cannot exceed 20 characters'],
-    match: [/^[\+]?[1-9][\d]{0,15}$/, 'Please provide a valid phone number']
+    match: [/^[+]?[1-9][\d]{0,15}$/, 'Please provide a valid phone number']
   },
   profileImageUrl: {
     type: String,
@@ -354,7 +353,6 @@ userSchema.methods.deactivateAccount = async function() {
   
   // Blacklist all user's tokens
   try {
-    const redisClient = getRedisClient();
     // This would require storing token hashes in Redis for the user
     // Implementation depends on how tokens are stored
     logger.info(`Account deactivated for user ${this._id}`);
@@ -378,7 +376,7 @@ userSchema.statics.search = function(query, options = {}) {
   const { role, department, skills, limit = 20, skip = 0 } = options;
   const { applyUserSearchFilter } = require('../utils/userSearch');
   
-  let searchQuery = { isActive: true };
+  const searchQuery = { isActive: true };
   
   applyUserSearchFilter(searchQuery, query);
   

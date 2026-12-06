@@ -1,19 +1,11 @@
 const express = require('express');
 const path = require('path');
 const router = express.Router();
-const Project = require('../models/Project');
-const News = require('../models/News');
 const User = require('../models/User');
-const Workshop = require('../models/Workshop');
-const Event = require('../models/Event');
-const ResearchArea = require('../models/ResearchArea');
 const { getPublicImpactMetrics } = require('../services/impactMetricsService');
 const { asyncHandler } = require('../middleware/errorHandler');
-const { getRedisClient } = require('../config/redis');
 const { getConnectionStatus } = require('../config/database');
 const { getAcademicYearStatus } = require('../services/academicYearService');
-
-const isRedisEnabled = () => process.env.REDIS_ENABLED === 'true';
 
 // Helper function to check database connection
 const checkDatabaseConnection = () => {

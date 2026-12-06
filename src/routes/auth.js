@@ -7,7 +7,7 @@ const { getRedisClient } = require('../config/redis');
 const isRedisEnabled = () => process.env.REDIS_ENABLED === 'true';
 const User = require('../models/User');
 const { asyncHandler, ApiError, validationErrorHandler, conflictErrorHandler, authenticationErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
-const { authRateLimit, verifyToken } = require('../middleware/auth');
+const { verifyToken } = require('../middleware/auth');
 const logger = require('../utils/logger');
 const { sendPasswordResetEmail, sendPasswordResetOtpEmail } = require('../services/emailService');
 const RoleApproval = require('../models/RoleApproval');
@@ -82,7 +82,7 @@ const registerValidation = [
   body('phone')
     .optional()
     .trim()
-    .matches(/^[\+]?[1-9][\d]{0,15}$/)
+    .matches(/^[+]?[1-9][\d]{0,15}$/)
     .withMessage('Please provide a valid phone number'),
 ];
 
@@ -206,7 +206,7 @@ router.post('/register', registerValidation, asyncHandler(async (req, res) => {
   // Validate requested role against pre-approvals
   let assignedRole = role || 'student';
   let roleAdjusted = false;
-  let requestedRole = role;
+  const requestedRole = role;
   if (assignedRole && assignedRole !== 'student') {
     const approval = await RoleApproval.findOne({ email: email.toLowerCase(), isActive: true });
     if (!approval || !approval.allowedRoles.includes(assignedRole)) {
@@ -371,7 +371,7 @@ router.post('/login', loginValidation, asyncHandler(async (req, res) => {
   });
 
   // Get all projects where user is involved (as leader, mentor, or member)
-  let projectsInvolvement = {
+  const projectsInvolvement = {
     total: 0,
     ledProjectsCount: 0,
     mentoredProjectsCount: 0,

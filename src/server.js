@@ -11,7 +11,6 @@ const hpp = require('hpp');
 require('dotenv').config();
 
 const { connectDB, getConnectionStatus } = require('./config/database');
-const { connectRedis } = require('./config/redis');
 const { setupSocketIO } = require('./config/socket');
 const { createCorsOptions } = require('./config/cors');
 const logger = require('./utils/logger');
@@ -45,9 +44,6 @@ const attendanceRoutes = require('./routes/attendance');
 const impactMetricsRoutes = require('./routes/impactMetrics');
 const envVaultRoutes = require('./routes/envVault');
 const achievementRoutes = require('./routes/achievements');
-const { default: mongoose } = require('mongoose');
-const ContactSubmission = require('./models/ContactSubmission');
-const User = require('./models/User');
 
 const app = express();
 const PORT = process.env.PORT || 3000;

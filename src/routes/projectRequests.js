@@ -1,7 +1,7 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
-const { verifyToken, requireTeamMember, requireMentor, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireMentor, requireAdmin } = require('../middleware/auth');
 const ProjectRequest = require('../models/ProjectRequest');
 const Project = require('../models/Project');
 const { sendProjectRequestStatusEmail } = require('../services/emailService');
@@ -813,7 +813,9 @@ router.post('/:id/approve', verifyToken, requireMentor, [param('id').isMongoId()
     try {
       const submitter = await User.findById(approvedRequest.submittedBy);
       await sendProjectRequestStatusEmail({ request: approvedRequest.toObject(), newStatus: 'approved', recipientEmail: submitter?.email });
-    } catch (_) {}
+    } catch (_) {
+      /* best-effort approval email */
+    }
   }
 
   res.json({
@@ -854,7 +856,9 @@ router.post(
   try {
     const submitter = await User.findById(pr.submittedBy);
     await sendProjectRequestStatusEmail({ request: pr.toObject(), newStatus: 'rejected', recipientEmail: submitter?.email });
-  } catch (_) {}
+  } catch (_) {
+    /* best-effort rejection email */
+  }
   res.json({ success: true, message: 'Request rejected', data: { request: pr } });
 }));
 
