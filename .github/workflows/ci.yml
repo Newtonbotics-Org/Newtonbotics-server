@@ -80,5 +80,6 @@ jobs:
           NODE_ENV: test
           REDIS_ENABLED: "false"
           JWT_SECRET: ci-test-jwt-secret-not-for-production
+          MONGODB_URI_TEST: mongodb://127.0.0.1:27017/newtonbotics_test
           MONGODB_URI: mongodb://127.0.0.1:27017/newtonbotics_test
         run: npx --no-install jest --runInBand --forceExit tests/integration/smoke.test.js

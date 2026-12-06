@@ -9,6 +9,19 @@ const logger = require('../utils/logger');
 const VALID_CONTACT_STATUSES = new Set(['new', 'in_progress', 'resolved', 'closed']);
 const VALID_CONTACT_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
 
+// GET /api/contact - Public route metadata
+router.get('/', (_req, res) => {
+  res.json({
+    success: true,
+    message: 'Contact route',
+    data: {
+      endpoints: [
+        'POST /api/contact/submit - Submit contact form'
+      ]
+    }
+  });
+});
+
 // POST /api/contact/submit - Submit contact form
 router.post('/submit', async (req, res) => {
   try {

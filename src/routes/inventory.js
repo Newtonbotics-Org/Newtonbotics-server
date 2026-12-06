@@ -80,6 +80,20 @@ function pickEquipmentFields(input) {
 // - PUT /api/inventory/equipment/:id/return - Return equipment
 // - POST /api/inventory/equipment/:id/urgent-checkout - Urgent checkout (records even if stock insufficient)
 
+// GET /api/inventory - Public route metadata
+router.get('/', (_req, res) => {
+  res.json({
+    success: true,
+    message: 'Inventory route',
+    data: {
+      endpoints: [
+        'GET /api/inventory/equipment - List equipment',
+        'GET /api/inventory/categories - List equipment categories'
+      ]
+    }
+  });
+});
+
 router.get('/upload-permission', verifyToken, requireAdmin, (req, res) => {
   res.set('Cache-Control', 'no-store').json({ success: true, data: { canUpload: true } });
 });
