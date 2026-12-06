@@ -23,7 +23,7 @@ const eventSchema = new mongoose.Schema(
       type: String, 
       trim: true,
       validate: {
-        validator: function(value) {
+        validator(value) {
           if (!value) return true; // Optional field
           // Validate time format: HH:MM or HH:MM:SS (24-hour format)
           const timePattern = /^([01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?$/;
@@ -36,7 +36,7 @@ const eventSchema = new mongoose.Schema(
       type: String, 
       trim: true,
       validate: {
-        validator: function(value) {
+        validator(value) {
           if (!value) return true; // Optional field
           // Validate time format: HH:MM or HH:MM:SS (24-hour format)
           const timePattern = /^([01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?$/;
@@ -65,7 +65,7 @@ const eventSchema = new mongoose.Schema(
             trim: true,
             maxlength: 500,
             validate: {
-              validator: function(value) {
+              validator(value) {
                 const urlPattern = /^https?:\/\/.+/i;
                 return urlPattern.test(value);
               },
@@ -81,7 +81,7 @@ const eventSchema = new mongoose.Schema(
       maxlength: 500, 
       trim: true,
       validate: {
-        validator: function(value) {
+        validator(value) {
           // Only validate if requiresRegistration is true and registrationFormLink is provided
           if (this.requiresRegistration && value) {
             // Basic URL validation
@@ -100,7 +100,7 @@ const eventSchema = new mongoose.Schema(
         maxlength: 50, 
         trim: true,
         validate: {
-          validator: function(value) {
+          validator(value) {
             // Only validate if showInNav is true and navLabel is provided
             if (this.featureOptions && this.featureOptions.showInNav && value) {
               return value.length >= 2;
@@ -160,8 +160,8 @@ eventSchema.methods.calculateStatus = function() {
   const now = new Date();
   
   // Build start and end datetime considering time if provided
-  let startDateTime = new Date(this.startDate);
-  let endDateTime = new Date(this.endDate);
+  const startDateTime = new Date(this.startDate);
+  const endDateTime = new Date(this.endDate);
   
   // If times are provided, combine date and time
   if (this.startTime) {

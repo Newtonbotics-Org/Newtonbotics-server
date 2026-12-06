@@ -48,7 +48,7 @@ const newsletterCampaignSchema = new mongoose.Schema(
     customEmails: [{ 
       type: String, 
       validate: {
-        validator: function(v) {
+        validator(v) {
           return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
         },
         message: 'Invalid email format'
@@ -57,7 +57,7 @@ const newsletterCampaignSchema = new mongoose.Schema(
     excludeEmails: [{ 
       type: String, 
       validate: {
-        validator: function(v) {
+        validator(v) {
           return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
         },
         message: 'Invalid email format'
@@ -88,7 +88,7 @@ const newsletterCampaignSchema = new mongoose.Schema(
     testEmails: [{ 
       type: String, 
       validate: {
-        validator: function(v) {
+        validator(v) {
           return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
         },
         message: 'Invalid email format'
@@ -121,7 +121,7 @@ newsletterCampaignSchema.virtual('campaignUrl').get(function() {
 newsletterCampaignSchema.methods.getRecipientCount = async function() {
   const NewsletterSubscription = mongoose.model('NewsletterSubscription');
   
-  let query = {};
+  const query = {};
   
   switch (this.targetAudience) {
     case 'active':
@@ -151,7 +151,7 @@ newsletterCampaignSchema.methods.getRecipientCount = async function() {
 newsletterCampaignSchema.methods.getRecipients = async function() {
   const NewsletterSubscription = mongoose.model('NewsletterSubscription');
   
-  let query = {};
+  const query = {};
   
   switch (this.targetAudience) {
     case 'active':

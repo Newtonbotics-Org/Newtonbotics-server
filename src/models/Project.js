@@ -1,5 +1,4 @@
 const mongoose = require('mongoose');
-const logger = require('../utils/logger');
 
 const projectSchema = new mongoose.Schema({
   sourceProjectRequestId: {
@@ -35,7 +34,7 @@ const projectSchema = new mongoose.Schema({
   startDate: {
     type: Date,
     validate: {
-      validator: function(value) {
+      validator(value) {
         if (this.status === 'completed' && !value) {
           return false;
         }
@@ -47,7 +46,7 @@ const projectSchema = new mongoose.Schema({
   endDate: {
     type: Date,
     validate: {
-      validator: function(value) {
+      validator(value) {
         if (value && this.startDate && value <= this.startDate) {
           return false;
         }
@@ -68,7 +67,7 @@ const projectSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
     validate: {
-      validator: async function(value) {
+      async validator(value) {
         if (!value) return true;
         const User = mongoose.model('User');
         const user = await User.findById(value);
@@ -82,7 +81,7 @@ const projectSchema = new mongoose.Schema({
     ref: 'User',
     required: [true, 'Team leader is required'],
     validate: {
-      validator: async function(value) {
+      async validator(value) {
         if (!value) return false;
         const User = mongoose.model('User');
         const user = await User.findById(value);
@@ -138,7 +137,7 @@ const projectSchema = new mongoose.Schema({
       ref: 'User',
       required: [true, 'Team member user ID is required'],
       validate: {
-        validator: async function(value) {
+        async validator(value) {
           const User = mongoose.model('User');
           const user = await User.findById(value);
           return user && user.isActive;
@@ -201,7 +200,7 @@ const projectSchema = new mongoose.Schema({
       type: Date,
       required: [true, 'Milestone due date is required'],
       validate: {
-        validator: function(value) {
+        validator(value) {
           if (this.parent().startDate && value < this.parent().startDate) {
             return false;
           }
@@ -216,7 +215,7 @@ const projectSchema = new mongoose.Schema({
     completedAt: {
       type: Date,
       validate: {
-        validator: function(value) {
+        validator(value) {
           if (value && value > this.dueDate) {
             return false;
           }
@@ -366,7 +365,7 @@ const projectSchema = new mongoose.Schema({
     leftAt: {
       type: Date,
       validate: {
-        validator: function(value) {
+        validator(value) {
           if (value && value < this.joinedAt) {
             return false;
           }
@@ -756,7 +755,7 @@ projectSchema.statics.findByTeamMember = function(userId) {
 projectSchema.statics.search = function(query, options = {}) {
   const { status, category, mentorId, teamLeaderId, priority, difficulty, limit = 20, skip = 0 } = options;
   
-  let searchQuery = { isPublic: true };
+  const searchQuery = { isPublic: true };
   
   if (query) {
     searchQuery.$text = { $search: query };

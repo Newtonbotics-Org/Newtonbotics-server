@@ -419,7 +419,7 @@ async function getNewsStatistics(startDate, endDate) {
   return { total, recent };
 }
 
-async function getEquipmentStatistics(startDate, endDate) {
+async function getEquipmentStatistics(_startDate, _endDate) {
   const [total, statusBreakdown] = await Promise.all([
     Equipment.countDocuments(),
     Equipment.aggregate([

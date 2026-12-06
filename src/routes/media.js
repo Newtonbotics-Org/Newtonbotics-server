@@ -1,7 +1,7 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
-const { optionalAuth, verifyToken, requireTeamMember, requireMentor, requireAdmin, requireProjectLeaderOrOwner, isLabMember } = require('../middleware/auth');
+const { optionalAuth, verifyToken, requireTeamMember, requireMentor, requireProjectLeaderOrOwner, isLabMember } = require('../middleware/auth');
 const Media = require('../models/Media');
 const MediaCategory = require('../models/MediaCategory');
 const MediaCollection = require('../models/MediaCollection');

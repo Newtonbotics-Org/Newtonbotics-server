@@ -5,7 +5,6 @@ const User = require('../models/User');
 const { 
   asyncHandler, 
   validationErrorHandler,
-  authorizationErrorHandler,
   notFoundErrorHandler,
   conflictErrorHandler,
 } = require('../middleware/errorHandler');

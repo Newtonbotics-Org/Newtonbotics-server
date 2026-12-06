@@ -329,7 +329,9 @@ router.post(
         subject: `Application received: ${news.title}`,
         text: `Thanks for applying to ${news.title}. We will review your application and get back to you.`,
       });
-    } catch (_) {}
+    } catch (_) {
+      /* best-effort acknowledgement email */
+    }
 
     res.status(201).json({ success: true, message: 'Application submitted', data: { application } });
   })
@@ -647,7 +649,9 @@ router.put(
         subject: `Application Update: ${news.title}`,
         text: `${message}\n\nStatus: ${req.body.status}\n${req.body.notes ? `Notes: ${req.body.notes}` : ''}`,
       });
-    } catch (_) {}
+    } catch (_) {
+      /* best-effort status update email */
+    }
 
     res.json({
       success: true,
