@@ -15,6 +15,7 @@ jest.mock('../../src/middleware/auth', () => ({
 
 jest.mock('../../src/models/Achievement', () => ({
   find: jest.fn(),
+  findById: jest.fn(),
   findOne: jest.fn(),
   create: jest.fn(),
   findByIdAndUpdate: jest.fn(),
@@ -49,6 +50,7 @@ describe('Achievements API', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     Achievement.find.mockReturnValue(query([]));
+    Achievement.findById.mockReturnValue(query(null));
     Achievement.findOne.mockReturnValue(query(null));
     Project.exists.mockResolvedValue(true);
     User.countDocuments.mockResolvedValue(0);
@@ -82,6 +84,7 @@ describe('Achievements API', () => {
   });
 
   test('admins can publish and unpublish a record', async () => {
+    Achievement.findById.mockReturnValue(query({ _id: '507f1f77bcf86cd799439011', teamMembers: [] }));
     Achievement.findByIdAndUpdate.mockImplementation((_id, update) => query({ isPublished: update.isPublished }));
     const app = createApp();
     const published = await request(app).put('/achievements/507f1f77bcf86cd799439011')
@@ -91,6 +94,94 @@ describe('Achievements API', () => {
     expect(published.status).toBe(200);
     expect(draft.status).toBe(200);
     expect(Achievement.findByIdAndUpdate.mock.calls.map((call) => call[1].isPublished)).toEqual([true, false]);
+  });
+
+  test('normalizes empty projectId and proofUrl and populates POST responses', async () => {
+    const populatedItem = {
+      _id: '507f1f77bcf86cd799439099',
+      competitionName: 'RoboFest',
+      award: 'Winner',
+      projectId: null,
+      teamMembers: [{ _id: '507f1f77bcf86cd799439012', firstName: 'Ada', lastName: 'Lovelace' }],
+      isPublished: false,
+    };
+    User.countDocuments.mockResolvedValue(1);
+    Achievement.create.mockResolvedValue({ _id: '507f1f77bcf86cd799439099' });
+    Achievement.findById.mockReturnValue(query(populatedItem));
+
+    const response = await request(createApp()).post('/achievements')
+      .set('Authorization', 'Bearer admin').set('x-test-role', 'admin')
+      .send({
+        competitionName: 'RoboFest',
+        award: 'Winner',
+        date: '2025-02-15',
+        projectId: '',
+        proofUrl: '',
+        teamMembers: ['507f1f77bcf86cd799439012'],
+      });
+
+    expect(response.status).toBe(201);
+    expect(Achievement.create).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: null,
+      proofUrl: '',
+      isPublished: false,
+    }));
+    expect(Achievement.findById).toHaveBeenCalledWith('507f1f77bcf86cd799439099');
+    expect(response.body.data.item).toEqual(populatedItem);
+  });
+
+  test('allows editing an achievement with an inactive existing member but rejects newly added inactive members', async () => {
+    const existingMemberId = '507f1f77bcf86cd799439012';
+    const newInactiveMemberId = '507f1f77bcf86cd799439013';
+    Achievement.findById.mockReturnValue(query({
+      _id: '507f1f77bcf86cd799439011',
+      teamMembers: [existingMemberId],
+      images: ['https://res.cloudinary.com/demo/award.jpg'],
+    }));
+    Achievement.findByIdAndUpdate.mockImplementation((_id, update) => query({
+      _id: '507f1f77bcf86cd799439011',
+      ...update,
+    }));
+
+    // Kept existing member (inactive) passes countDocuments without isActive: true
+    User.countDocuments.mockResolvedValueOnce(1);
+    const keepRes = await request(createApp()).put('/achievements/507f1f77bcf86cd799439011')
+      .set('Authorization', 'Bearer admin').set('x-test-role', 'admin')
+      .send({
+        award: 'First Runner-Up',
+        teamMembers: [existingMemberId],
+        images: ['https://res.cloudinary.com/demo/award.jpg'],
+      });
+    expect(keepRes.status).toBe(200);
+    expect(User.countDocuments).toHaveBeenCalledWith({ _id: { $in: [existingMemberId] } });
+    expect(keepRes.body.data.item.images).toEqual(['https://res.cloudinary.com/demo/award.jpg']);
+
+    // Newly added inactive member fails isActive: true check
+    User.countDocuments
+      .mockResolvedValueOnce(1) // kept existing
+      .mockResolvedValueOnce(0); // newly added inactive
+    const addInactiveRes = await request(createApp()).put('/achievements/507f1f77bcf86cd799439011')
+      .set('Authorization', 'Bearer admin').set('x-test-role', 'admin')
+      .send({
+        teamMembers: [existingMemberId, newInactiveMemberId],
+      });
+    expect(addInactiveRes.status).toBe(400);
+    expect(User.countDocuments).toHaveBeenLastCalledWith({
+      _id: { $in: [newInactiveMemberId] },
+      isActive: true,
+    });
+  });
+
+  test('admin listing queries all achievements including drafts', async () => {
+    Achievement.find.mockReturnValue(query([
+      { _id: '1', isPublished: false },
+      { _id: '2', isPublished: true },
+    ]));
+    const response = await request(createApp()).get('/achievements/admin')
+      .set('Authorization', 'Bearer admin').set('x-test-role', 'admin');
+    expect(response.status).toBe(200);
+    expect(Achievement.find).toHaveBeenCalledWith({});
+    expect(response.body.data.items).toHaveLength(2);
   });
 
   test('accepts existing projects, active members, and HTTPS achievement images', async () => {

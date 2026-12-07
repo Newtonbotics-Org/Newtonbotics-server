@@ -38,24 +38,49 @@ function pickFields(body, includePublication = true) {
     if ((!includePublication && field === 'isPublished') || !Object.prototype.hasOwnProperty.call(body, field)) return;
     data[field] = body[field];
   });
+  if (Object.prototype.hasOwnProperty.call(data, 'projectId')) {
+    const trimmedProjectId = typeof data.projectId === 'string' ? data.projectId.trim() : data.projectId;
+    data.projectId = trimmedProjectId || null;
+  }
+  if (Object.prototype.hasOwnProperty.call(data, 'proofUrl')) {
+    data.proofUrl = typeof data.proofUrl === 'string' ? data.proofUrl.trim() : '';
+  }
   if (typeof data.description === 'string') {
     data.description = sanitizeHtml(data.description, { allowedTags: [], allowedAttributes: {} });
   }
   return data;
 }
 
-async function validateReferences(data) {
+async function validateReferences(data, existingItem = null) {
   if (data.projectId && !(await Project.exists({ _id: data.projectId }))) {
     const error = new Error('Project not found');
     error.statusCode = 400;
     throw error;
   }
   if (data.teamMembers?.length) {
-    const count = await User.countDocuments({ _id: { $in: data.teamMembers }, isActive: true });
-    if (count !== new Set(data.teamMembers.map(String)).size) {
-      const error = new Error('One or more active team members were not found');
-      error.statusCode = 400;
-      throw error;
+    const uniqueMemberIds = Array.from(new Set(data.teamMembers.map(String)));
+    const existingMemberSet = new Set(
+      (existingItem?.teamMembers || []).map((memberId) => String(memberId._id || memberId))
+    );
+    const keptMemberIds = uniqueMemberIds.filter((id) => existingMemberSet.has(id));
+    const addedMemberIds = uniqueMemberIds.filter((id) => !existingMemberSet.has(id));
+
+    if (keptMemberIds.length) {
+      const keptCount = await User.countDocuments({ _id: { $in: keptMemberIds } });
+      if (keptCount !== keptMemberIds.length) {
+        const error = new Error('One or more existing team members were not found');
+        error.statusCode = 400;
+        throw error;
+      }
+    }
+
+    if (addedMemberIds.length) {
+      const addedCount = await User.countDocuments({ _id: { $in: addedMemberIds }, isActive: true });
+      if (addedCount !== addedMemberIds.length) {
+        const error = new Error('One or more active team members were not found');
+        error.statusCode = 400;
+        throw error;
+      }
     }
   }
 }
@@ -83,17 +108,22 @@ router.post('/', ...adminOnly, fields, asyncHandler(async (req, res) => {
     return res.status(400).json({ success: false, message: 'Competition, award, and date are required' });
   }
   await validateReferences(data);
-  const item = await Achievement.create({ ...data, isPublished: false });
-  res.status(201).json({ success: true, data: { item } });
+  const created = await Achievement.create({ ...data, isPublished: false });
+  const item = await Achievement.findById(created._id)
+    .populate('projectId', 'title')
+    .populate('teamMembers', 'firstName lastName');
+  res.status(201).json({ success: true, data: { item: item || created } });
 }));
 
 router.put('/:id', ...adminOnly, [param('id').isMongoId(), ...fields], asyncHandler(async (req, res) => {
   validated(req);
-  if (!Object.keys(pickFields(req.body)).length) {
+  const data = pickFields(req.body);
+  if (!Object.keys(data).length) {
     return res.status(400).json({ success: false, message: 'No editable fields provided' });
   }
-  const data = pickFields(req.body);
-  await validateReferences(data);
+  const existing = await Achievement.findById(req.params.id);
+  if (!existing) throw notFoundErrorHandler('Achievement');
+  await validateReferences(data, existing);
   const item = await Achievement.findByIdAndUpdate(req.params.id, data, { new: true, runValidators: true, strict: 'throw' })
     .populate('projectId', 'title')
     .populate('teamMembers', 'firstName lastName');
