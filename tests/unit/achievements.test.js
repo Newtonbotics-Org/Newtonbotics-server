@@ -5,12 +5,15 @@ const { errorHandler } = require('../../src/middleware/errorHandler');
 jest.mock('../../src/middleware/auth', () => ({
   verifyToken: (req, res, next) => {
     if (!req.headers.authorization) return res.status(401).json({ success: false });
-    req.user = { role: req.headers['x-test-role'] || 'team_member' };
+    const subrolesHeader = req.headers['x-test-subroles'];
+    req.user = {
+      role: req.headers['x-test-role'] || 'team_member',
+      subroles: typeof subrolesHeader === 'string' && subrolesHeader.trim()
+        ? subrolesHeader.split(',').map((s) => s.trim())
+        : [],
+    };
     next();
   },
-  requireAdmin: (req, res, next) => req.user.role === 'admin'
-    ? next()
-    : res.status(403).json({ success: false }),
 }));
 
 jest.mock('../../src/models/Achievement', () => ({
@@ -65,22 +68,62 @@ describe('Achievements API', () => {
     expect(Achievement.find.mock.results[0].value.sort).toHaveBeenCalledWith({ date: -1, createdAt: -1 });
   });
 
-  test('admin list, create, and edit reject unauthorized requests', async () => {
+  test('admin list, create, and edit allow only admin, lab_president, lab_vice_president, and social_media_manager', async () => {
     const app = createApp();
     expect((await request(app).get('/achievements/admin')).status).toBe(401);
     expect((await request(app).post('/achievements').send({ competitionName: 'Event', award: 'Gold', date: '2025-01-01' })).status).toBe(401);
     expect((await request(app).post('/achievements').set('Authorization', 'Bearer x').send({ competitionName: 'Event', award: 'Gold', date: '2025-01-01' })).status).toBe(403);
+    for (const deniedSubrole of ['event_manager', 'finance_manager', 'inventory_management', 'project_manager', 'marketing_head']) {
+      expect((await request(app).get('/achievements/admin').set('Authorization', 'Bearer x').set('x-test-role', 'team_member').set('x-test-subroles', deniedSubrole)).status).toBe(403);
+    }
     expect((await request(app).put('/achievements/507f1f77bcf86cd799439011').set('Authorization', 'Bearer x').send({ isPublished: true })).status).toBe(403);
+
+    for (const subroles of ['lab_president', 'lab_vice_president', 'social_media_manager', 'Lab Vice-President']) {
+      const res = await request(app)
+        .get('/achievements/admin')
+        .set('Authorization', 'Bearer x')
+        .set('x-test-role', 'team_member')
+        .set('x-test-subroles', subroles);
+      expect(res.status).toBe(200);
+    }
   });
 
-  test('creation always starts as a draft and ignores publication mass assignment', async () => {
-    Achievement.create.mockImplementation(async (item) => item);
+  test('creation publishes by default, ignores non-editable mass assignment, and rejects completely empty payloads', async () => {
+    Achievement.create.mockImplementation(async (item) => ({ _id: '507f1f77bcf86cd799439055', ...item }));
+    Achievement.findById.mockImplementation((id) => query({ _id: id, competitionName: 'Regional Robotics', isPublished: true }));
     const response = await request(createApp()).post('/achievements')
       .set('Authorization', 'Bearer admin').set('x-test-role', 'admin')
-      .send({ competitionName: 'Regional Robotics', award: 'First place', date: '2025-01-01', isPublished: true, isAdmin: true });
+      .send({ competitionName: 'Regional Robotics', award: 'First place', date: '2025-01-01', isAdmin: true });
     expect(response.status).toBe(201);
-    expect(Achievement.create).toHaveBeenCalledWith(expect.objectContaining({ isPublished: false }));
+    expect(Achievement.create).toHaveBeenCalledWith(expect.objectContaining({ isPublished: true }));
     expect(Achievement.create.mock.calls[0][0]).not.toHaveProperty('isAdmin');
+
+    const emptyRes = await request(createApp()).post('/achievements')
+      .set('Authorization', 'Bearer admin').set('x-test-role', 'admin')
+      .send({ competitionName: '', award: '', date: '', description: '   ' });
+    expect(emptyRes.status).toBe(400);
+  });
+
+  test('allows creating an achievement without competitionName, award, or date when meaningful data is provided', async () => {
+    Achievement.create.mockImplementation(async (item) => ({ _id: '507f1f77bcf86cd799439066', ...item }));
+    Achievement.findById.mockImplementation((id) => query({ _id: id, description: 'Won Best Prototype showcase', isPublished: true }));
+    const response = await request(createApp()).post('/achievements')
+      .set('Authorization', 'Bearer smm').set('x-test-role', 'team_member').set('x-test-subroles', 'social_media_manager')
+      .send({
+        competitionName: '',
+        award: '',
+        date: '',
+        description: 'Won Best Prototype showcase',
+        images: ['https://res.cloudinary.com/demo/showcase.jpg'],
+      });
+    expect(response.status).toBe(201);
+    expect(Achievement.create).toHaveBeenCalledWith(expect.objectContaining({
+      competitionName: '',
+      award: '',
+      date: null,
+      description: 'Won Best Prototype showcase',
+      isPublished: true,
+    }));
   });
 
   test('admins can publish and unpublish a record', async () => {
@@ -124,7 +167,7 @@ describe('Achievements API', () => {
     expect(Achievement.create).toHaveBeenCalledWith(expect.objectContaining({
       projectId: null,
       proofUrl: '',
-      isPublished: false,
+      isPublished: true,
     }));
     expect(Achievement.findById).toHaveBeenCalledWith('507f1f77bcf86cd799439099');
     expect(response.body.data.item).toEqual(populatedItem);

@@ -2,18 +2,52 @@ const express = require('express');
 const sanitizeHtml = require('sanitize-html');
 const { body, param, validationResult } = require('express-validator');
 const mongoose = require('mongoose');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken } = require('../middleware/auth');
 const Achievement = require('../models/Achievement');
 const Project = require('../models/Project');
 const User = require('../models/User');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
 
 const router = express.Router();
-const adminOnly = [verifyToken, requireAdmin];
+
+const ACHIEVEMENT_ALLOWED_SUBROLES = new Set([
+  'lab_president',
+  'lab_vice_president',
+  'social_media_manager',
+]);
+
+function normalizeSubrole(value) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+}
+
+function canManageAchievements(user) {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (user.role !== 'team_member' || !Array.isArray(user.subroles)) return false;
+  return user.subroles.some((subrole) => ACHIEVEMENT_ALLOWED_SUBROLES.has(normalizeSubrole(subrole)));
+}
+
+const requireAchievementManager = (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({ success: false, message: 'Authentication required' });
+  }
+  if (!canManageAchievements(req.user)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Access denied. Requires Admin, President, Vice-President, or Social Media Manager role.',
+    });
+  }
+  next();
+};
+
+const achievementManagersOnly = [verifyToken, requireAchievementManager];
 const fields = [
-  body('competitionName').optional().isString().trim().isLength({ min: 2, max: 200 }),
-  body('award').optional().isString().trim().isLength({ min: 1, max: 200 }),
-  body('date').optional().isISO8601().toDate(),
+  body('competitionName').optional({ nullable: true, checkFalsy: true }).isString().trim().isLength({ min: 2, max: 200 }),
+  body('award').optional({ nullable: true, checkFalsy: true }).isString().trim().isLength({ min: 1, max: 200 }),
+  body('date').optional({ nullable: true, checkFalsy: true }).isISO8601().toDate(),
   body('organizer').optional({ nullable: true }).isString().trim().isLength({ max: 200 }),
   body('location').optional({ nullable: true }).isString().trim().isLength({ max: 200 }),
   body('description').optional({ nullable: true }).isString().isLength({ max: 5000 }),
@@ -38,6 +72,21 @@ function pickFields(body, includePublication = true) {
     if ((!includePublication && field === 'isPublished') || !Object.prototype.hasOwnProperty.call(body, field)) return;
     data[field] = body[field];
   });
+  if (Object.prototype.hasOwnProperty.call(data, 'competitionName')) {
+    data.competitionName = typeof data.competitionName === 'string' ? data.competitionName.trim() : '';
+  }
+  if (Object.prototype.hasOwnProperty.call(data, 'award')) {
+    data.award = typeof data.award === 'string' ? data.award.trim() : '';
+  }
+  if (Object.prototype.hasOwnProperty.call(data, 'date')) {
+    data.date = data.date || null;
+  }
+  if (Object.prototype.hasOwnProperty.call(data, 'organizer')) {
+    data.organizer = typeof data.organizer === 'string' ? data.organizer.trim() : '';
+  }
+  if (Object.prototype.hasOwnProperty.call(data, 'location')) {
+    data.location = typeof data.location === 'string' ? data.location.trim() : '';
+  }
   if (Object.prototype.hasOwnProperty.call(data, 'projectId')) {
     const trimmedProjectId = typeof data.projectId === 'string' ? data.projectId.trim() : data.projectId;
     data.projectId = trimmedProjectId || null;
@@ -46,9 +95,24 @@ function pickFields(body, includePublication = true) {
     data.proofUrl = typeof data.proofUrl === 'string' ? data.proofUrl.trim() : '';
   }
   if (typeof data.description === 'string') {
-    data.description = sanitizeHtml(data.description, { allowedTags: [], allowedAttributes: {} });
+    data.description = sanitizeHtml(data.description, { allowedTags: [], allowedAttributes: {} }).trim();
   }
   return data;
+}
+
+function hasMeaningfulAchievementData(data) {
+  return Boolean(
+    data.competitionName ||
+    data.award ||
+    data.date ||
+    data.organizer ||
+    data.location ||
+    data.description ||
+    data.projectId ||
+    data.proofUrl ||
+    (Array.isArray(data.teamMembers) && data.teamMembers.length > 0) ||
+    (Array.isArray(data.images) && data.images.length > 0)
+  );
 }
 
 async function validateReferences(data, existingItem = null) {
@@ -93,7 +157,7 @@ router.get('/', asyncHandler(async (_req, res) => {
   res.json({ success: true, data: { items } });
 }));
 
-router.get('/admin', ...adminOnly, asyncHandler(async (_req, res) => {
+router.get('/admin', ...achievementManagersOnly, asyncHandler(async (_req, res) => {
   const items = await Achievement.find({})
     .populate('projectId', 'title')
     .populate('teamMembers', 'firstName lastName')
@@ -101,21 +165,22 @@ router.get('/admin', ...adminOnly, asyncHandler(async (_req, res) => {
   res.json({ success: true, data: { items } });
 }));
 
-router.post('/', ...adminOnly, fields, asyncHandler(async (req, res) => {
+router.post('/', ...achievementManagersOnly, fields, asyncHandler(async (req, res) => {
   validated(req);
-  const data = pickFields(req.body, false);
-  if (!data.competitionName || !data.award || !data.date) {
-    return res.status(400).json({ success: false, message: 'Competition, award, and date are required' });
+  const data = pickFields(req.body, true);
+  if (!hasMeaningfulAchievementData(data)) {
+    return res.status(400).json({ success: false, message: 'Please provide at least one achievement detail before submitting' });
   }
   await validateReferences(data);
-  const created = await Achievement.create({ ...data, isPublished: false });
+  const isPublished = Object.prototype.hasOwnProperty.call(data, 'isPublished') ? Boolean(data.isPublished) : true;
+  const created = await Achievement.create({ ...data, isPublished });
   const item = await Achievement.findById(created._id)
     .populate('projectId', 'title')
     .populate('teamMembers', 'firstName lastName');
   res.status(201).json({ success: true, data: { item: item || created } });
 }));
 
-router.put('/:id', ...adminOnly, [param('id').isMongoId(), ...fields], asyncHandler(async (req, res) => {
+router.put('/:id', ...achievementManagersOnly, [param('id').isMongoId(), ...fields], asyncHandler(async (req, res) => {
   validated(req);
   const data = pickFields(req.body);
   if (!Object.keys(data).length) {
@@ -131,7 +196,7 @@ router.put('/:id', ...adminOnly, [param('id').isMongoId(), ...fields], asyncHand
   res.json({ success: true, data: { item } });
 }));
 
-router.delete('/:id', ...adminOnly, [param('id').isMongoId()], asyncHandler(async (req, res) => {
+router.delete('/:id', ...achievementManagersOnly, [param('id').isMongoId()], asyncHandler(async (req, res) => {
   validated(req);
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid achievement ID' });
   const item = await Achievement.findByIdAndDelete(req.params.id);
