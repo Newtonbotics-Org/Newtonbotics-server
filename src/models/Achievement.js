@@ -1,9 +1,9 @@
 const mongoose = require('mongoose');
 
 const achievementSchema = new mongoose.Schema({
-  competitionName: { type: String, required: true, trim: true, maxlength: 200 },
-  award: { type: String, required: true, trim: true, maxlength: 200 },
-  date: { type: Date, required: true },
+  competitionName: { type: String, trim: true, maxlength: 200 },
+  award: { type: String, trim: true, maxlength: 200 },
+  date: { type: Date },
   organizer: { type: String, trim: true, maxlength: 200 },
   location: { type: String, trim: true, maxlength: 200 },
   description: { type: String, trim: true, maxlength: 5000 },
