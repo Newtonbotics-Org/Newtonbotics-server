@@ -12,7 +12,7 @@ const LASER_ENGRAVING_RATES = Object.freeze({
 });
 
 const DOOM_SPECIAL_RATES = Object.freeze({
-  unitPrice: 849,
+  unitPrice: 499,
   maxQuantity: 5,
   productName: 'Doctor Doom Doomsday Mask',
   modelUrl: 'https://makerworld.com/en/models/3267759-doctor-doom-doomsday-mask#profileId-3705017',

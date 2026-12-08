@@ -65,7 +65,7 @@ jest.mock('../../src/models/FabricationOrder', () => {
     sort: () => chain,
     limit: () => chain,
     select: () => chain,
-    lean: async () => [{ _id: 'o1', orderReference: 'FAB-2026-0001', customerName: 'Test', serviceType: 'doom_special', quotedAmount: 849, quantity: 1, status: 'Pending Review', createdAt: new Date() }],
+    lean: async () => [{ _id: 'o1', orderReference: 'FAB-2026-0001', customerName: 'Test', serviceType: 'doom_special', quotedAmount: 499, quantity: 1, status: 'Pending Review', createdAt: new Date() }],
   };
   return { countDocuments: jest.fn(async () => 1), find: jest.fn(() => chain) };
 });
