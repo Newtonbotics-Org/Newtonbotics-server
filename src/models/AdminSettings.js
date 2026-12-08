@@ -22,6 +22,10 @@ const DEFAULT_ADMIN_PANEL_SETTINGS = {
     cacheEnabled: true,
     apiRateLimit: 1000,
   },
+  fabrication: {
+    paymentQrUrl: '',
+    paymentInstructions: 'Scan the QR code to pay the quoted amount and include your Order Reference in the payment remarks.',
+  },
 };
 
 const adminSettingsSchema = new mongoose.Schema(
@@ -47,6 +51,10 @@ const adminSettingsSchema = new mongoose.Schema(
       logLevel: { type: String, enum: ['error', 'warn', 'info', 'debug'], default: DEFAULT_ADMIN_PANEL_SETTINGS.system.logLevel },
       cacheEnabled: { type: Boolean, default: DEFAULT_ADMIN_PANEL_SETTINGS.system.cacheEnabled },
       apiRateLimit: { type: Number, min: 10, max: 100000, default: DEFAULT_ADMIN_PANEL_SETTINGS.system.apiRateLimit },
+    },
+    fabrication: {
+      paymentQrUrl: { type: String, maxlength: 1000, trim: true, default: DEFAULT_ADMIN_PANEL_SETTINGS.fabrication.paymentQrUrl },
+      paymentInstructions: { type: String, maxlength: 2000, trim: true, default: DEFAULT_ADMIN_PANEL_SETTINGS.fabrication.paymentInstructions },
     },
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   },

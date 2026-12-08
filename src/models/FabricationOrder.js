@@ -1,0 +1,111 @@
+const mongoose = require('mongoose');
+
+const ORDER_STATUSES = [
+  'Pending Review',
+  'Awaiting Payment',
+  'Payment Received',
+  'Processing',
+  'Completed',
+  'Rejected',
+  'Cancelled',
+];
+
+const SERVICE_TYPES = ['3d_printing', 'laser_engraving'];
+
+const auditEntrySchema = new mongoose.Schema(
+  {
+    action: { type: String, required: true, trim: true, maxlength: 100 },
+    fromStatus: { type: String, trim: true, maxlength: 50 },
+    toStatus: { type: String, trim: true, maxlength: 50 },
+    note: { type: String, trim: true, maxlength: 500 },
+    quotedAmount: { type: Number, min: 0 },
+    changedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    changedByName: { type: String, trim: true, maxlength: 150 },
+    changedAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
+const pricingBreakdownSchema = new mongoose.Schema(
+  {
+    baseCharge: { type: Number, default: 0 },
+    weightCharge: { type: Number, default: 0 },
+    timeCharge: { type: Number, default: 0 },
+    colourCharge: { type: Number, default: 0 },
+    fixedCharge: { type: Number, default: 0 },
+    totalMinutes: { type: Number, default: 0 },
+    freeMinutes: { type: Number, default: 60 },
+    billableMinutes: { type: Number, default: 0 },
+    total: { type: Number, required: true, min: 0 },
+  },
+  { _id: false }
+);
+
+const engravingItemSchema = new mongoose.Schema(
+  {
+    imageUrl: { type: String, required: true, trim: true, maxlength: 1000 },
+    fileName: { type: String, required: true, trim: true, maxlength: 255 },
+    quantity: { type: Number, required: true, min: 1, max: 1000 },
+    unitPrice: { type: Number, required: true, default: 80 },
+    lineTotal: { type: Number, required: true, min: 80 },
+  },
+  { _id: false }
+);
+
+const fabricationOrderSchema = new mongoose.Schema(
+  {
+    orderReference: { type: String, required: true, unique: true, index: true, trim: true },
+    trackingTokenHash: { type: String, required: true, unique: true, index: true, select: false },
+    trackingTokenEncrypted: { type: String, select: false },
+
+    customerName: { type: String, required: true, trim: true, maxlength: 120 },
+    customerPhone: { type: String, required: true, trim: true, maxlength: 20 },
+    customerEmail: { type: String, required: true, lowercase: true, trim: true, maxlength: 254 },
+
+    serviceType: { type: String, required: true, enum: SERVICE_TYPES, index: true },
+    modelName: { type: String, trim: true, maxlength: 200, default: '' },
+    modelUrl: { type: String, trim: true, maxlength: 1000, default: '' },
+    modelHeightCm: { type: Number, min: 0.1, max: 500 },
+    engravingDimensions: { type: String, trim: true, maxlength: 120 },
+    engravingImages: { type: [engravingItemSchema], default: [] },
+    totalEngravingQuantity: { type: Number, min: 0, default: 0 },
+
+    colourCount: { type: Number, min: 1, max: 20, default: 1 },
+    selectedColours: [{ type: String, trim: true, maxlength: 50 }],
+    additionalInstructions: { type: String, trim: true, maxlength: 2000 },
+    modelNotes: { type: String, trim: true, maxlength: 2000 },
+
+    estimatedWeightGrams: { type: Number, min: 0.1, max: 100000 },
+    estimatedPrintHours: { type: Number, min: 0, max: 1000 },
+    estimatedPrintTimeHours: { type: Number, min: 0, max: 1000 },
+    estimatedPrintTimeMinutes: { type: Number, min: 0, max: 59 },
+    estimatedTotalPrintMinutes: { type: Number, min: 0, max: 60000 },
+    quotedAmount: { type: Number, min: 0 },
+    pricingBreakdown: { type: pricingBreakdownSchema },
+    quotedAt: { type: Date },
+    quotedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+
+    paymentStatus: { type: String, enum: ['unpaid', 'paid'], default: 'unpaid', index: true },
+    paymentConfirmedAt: { type: Date },
+    paymentConfirmedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    paymentReference: { type: String, trim: true, maxlength: 120 },
+    estimatedDeliveryDate: { type: Date },
+
+    status: { type: String, enum: ORDER_STATUSES, default: 'Pending Review', index: true },
+    statusReason: { type: String, trim: true, maxlength: 500 },
+    internalNotes: { type: String, trim: true, maxlength: 2000 },
+    completedAt: { type: Date },
+
+    auditHistory: [auditEntrySchema],
+  },
+  { timestamps: true, strict: 'throw' }
+);
+
+fabricationOrderSchema.index({ createdAt: -1 });
+fabricationOrderSchema.index({ status: 1, createdAt: -1 });
+
+const FabricationOrder = mongoose.model('FabricationOrder', fabricationOrderSchema);
+FabricationOrder.ORDER_STATUSES = ORDER_STATUSES;
+FabricationOrder.SERVICE_TYPES = SERVICE_TYPES;
+
+module.exports = FabricationOrder;

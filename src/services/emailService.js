@@ -454,3 +454,104 @@ async function sendTestNewsletter({ campaign, testEmails }) {
 
 module.exports.sendNewsletterCampaign = sendNewsletterCampaign;
 module.exports.sendTestNewsletter = sendTestNewsletter;
+
+function formatServiceLabel(serviceType) {
+  return serviceType === 'laser_engraving' ? 'Laser Engraving' : '3D Printing';
+}
+
+function buildTrackingLink(trackingToken) {
+  const frontendBase = (process.env.FRONTEND_URL || process.env.APP_BASE_URL || 'http://localhost:3000').replace(/\/+$/, '');
+  return `${frontendBase}/orders/track?token=${encodeURIComponent(trackingToken || '')}`;
+}
+
+async function sendFabricationOrderReceivedEmail({ order, trackingToken }) {
+  const trackingUrl = buildTrackingLink(trackingToken);
+  const serviceLabel = formatServiceLabel(order.serviceType);
+  const subject = `Order Received: ${order.orderReference} (${serviceLabel})`;
+  const html = `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827;">
+      <h2>We have received your ${escapeHtml(serviceLabel)} request</h2>
+      <p>Hi ${escapeHtml(order.customerName)},</p>
+      <p>Your order has been logged for review by the NewtonBotics Lab team.</p>
+      <p><strong>Order Reference:</strong> ${escapeHtml(order.orderReference)}<br/>
+         <strong>Service:</strong> ${escapeHtml(serviceLabel)}<br/>
+         <strong>Model:</strong> ${escapeHtml(order.modelName)}<br/>
+         <strong>Status:</strong> ${escapeHtml(order.status)}</p>
+      <p>You will receive a quotation email once your model has been reviewed.</p>
+      <p><a href="${escapeHtml(trackingUrl)}">Track your order status</a></p>
+    </div>
+  `;
+  const text = `Order Received: ${order.orderReference}\nService: ${serviceLabel}\nModel: ${order.modelName}\nStatus: ${order.status}\nTrack your order: ${trackingUrl}`;
+  return sendEmail({ to: order.customerEmail, subject, html, text });
+}
+
+async function sendFabricationQuotationEmail({ order, trackingToken, paymentQrUrl, paymentInstructions }) {
+  const trackingUrl = buildTrackingLink(trackingToken);
+  const serviceLabel = formatServiceLabel(order.serviceType);
+  const subject = `Quotation Ready: ${order.orderReference} (₹${order.quotedAmount})`;
+  const safeQr = paymentQrUrl && /^https?:\/\//i.test(paymentQrUrl) ? escapeHtml(paymentQrUrl) : '';
+  const qrBlock = safeQr
+    ? `<p><strong>Payment QR Code:</strong><br/><img src="${safeQr}" alt="NewtonBotics Payment QR Code" style="max-width:240px;border:1px solid #e5e7eb;border-radius:8px;padding:8px;"/></p>`
+    : '';
+  const html = `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827;">
+      <h2>Your ${escapeHtml(serviceLabel)} order is approved</h2>
+      <p>Hi ${escapeHtml(order.customerName)},</p>
+      <p>Your order <strong>${escapeHtml(order.orderReference)}</strong> for <strong>${escapeHtml(order.modelName)}</strong> has been reviewed and approved.</p>
+      <p><strong>Quoted Amount:</strong> ₹${escapeHtml(order.quotedAmount)}</p>
+      <p><strong>Payment Instructions:</strong><br/>${escapeHtml(paymentInstructions || 'Complete payment and share your payment reference with the lab team.')}</p>
+      ${qrBlock}
+      <p>Production will begin once payment receipt is confirmed by our team.</p>
+      <p><a href="${escapeHtml(trackingUrl)}">Track your order status</a></p>
+    </div>
+  `;
+  const text = `Quotation Ready for ${order.orderReference}\nService: ${serviceLabel}\nModel: ${order.modelName}\nQuoted Amount: ₹${order.quotedAmount}\nPayment Instructions: ${paymentInstructions || ''}\n${safeQr ? `Payment QR: ${paymentQrUrl}\n` : ''}Track your order: ${trackingUrl}`;
+  return sendEmail({ to: order.customerEmail, subject, html, text });
+}
+
+async function sendFabricationPaymentConfirmedEmail({ order, trackingToken }) {
+  const trackingUrl = buildTrackingLink(trackingToken);
+  const serviceLabel = formatServiceLabel(order.serviceType);
+  const deliveryStr = order.estimatedDeliveryDate
+    ? new Date(order.estimatedDeliveryDate).toDateString()
+    : 'At least 7 days from payment confirmation';
+  const subject = `Payment Confirmed: ${order.orderReference}`;
+  const html = `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827;">
+      <h2>Payment confirmed for ${escapeHtml(order.orderReference)}</h2>
+      <p>Hi ${escapeHtml(order.customerName)},</p>
+      <p>We have confirmed your payment of <strong>₹${escapeHtml(order.quotedAmount)}</strong> for <strong>${escapeHtml(order.modelName)}</strong> (${escapeHtml(serviceLabel)}).</p>
+      <p><strong>Expected Delivery Date:</strong> ${escapeHtml(deliveryStr)}</p>
+      <p><a href="${escapeHtml(trackingUrl)}">Track your order status</a></p>
+    </div>
+  `;
+  const text = `Payment Confirmed for ${order.orderReference}\nAmount: ₹${order.quotedAmount}\nExpected Delivery Date: ${deliveryStr}\nTrack your order: ${trackingUrl}`;
+  return sendEmail({ to: order.customerEmail, subject, html, text });
+}
+
+async function sendFabricationStatusEmail({ order, trackingToken, statusLabel, reason }) {
+  const trackingUrl = buildTrackingLink(trackingToken);
+  const serviceLabel = formatServiceLabel(order.serviceType);
+  const subject = `Order ${statusLabel}: ${order.orderReference}`;
+  const reasonHtml = reason ? `<p><strong>Details:</strong> ${escapeHtml(reason)}</p>` : '';
+  const deliveryHtml = order.estimatedDeliveryDate
+    ? `<p><strong>Expected Delivery Date:</strong> ${escapeHtml(new Date(order.estimatedDeliveryDate).toDateString())}</p>`
+    : '';
+  const html = `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827;">
+      <h2>Order Status Update: ${escapeHtml(statusLabel)}</h2>
+      <p>Hi ${escapeHtml(order.customerName)},</p>
+      <p>Your ${escapeHtml(serviceLabel)} order <strong>${escapeHtml(order.orderReference)}</strong> (${escapeHtml(order.modelName)}) is now <strong>${escapeHtml(statusLabel)}</strong>.</p>
+      ${deliveryHtml}
+      ${reasonHtml}
+      <p><a href="${escapeHtml(trackingUrl)}">Track your order status</a></p>
+    </div>
+  `;
+  const text = `Order ${statusLabel}: ${order.orderReference}\nModel: ${order.modelName}\n${reason ? `Details: ${reason}\n` : ''}Track your order: ${trackingUrl}`;
+  return sendEmail({ to: order.customerEmail, subject, html, text });
+}
+
+module.exports.sendFabricationOrderReceivedEmail = sendFabricationOrderReceivedEmail;
+module.exports.sendFabricationQuotationEmail = sendFabricationQuotationEmail;
+module.exports.sendFabricationPaymentConfirmedEmail = sendFabricationPaymentConfirmedEmail;
+module.exports.sendFabricationStatusEmail = sendFabricationStatusEmail;

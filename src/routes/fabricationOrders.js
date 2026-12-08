@@ -1,0 +1,723 @@
+const express = require('express');
+const crypto = require('crypto');
+const rateLimit = require('express-rate-limit');
+const { body, param, validationResult } = require('express-validator');
+const { verifyToken } = require('../middleware/auth');
+const FabricationOrder = require('../models/FabricationOrder');
+const AdminSettings = require('../models/AdminSettings');
+const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
+const { calculateLaserEngravingPrice, calculateOrderQuotation, getRateCard } = require('../services/fabricationPricingService');
+const {
+  sendFabricationOrderReceivedEmail,
+  sendFabricationQuotationEmail,
+  sendFabricationPaymentConfirmedEmail,
+  sendFabricationStatusEmail,
+} = require('../services/emailService');
+const logger = require('../utils/logger');
+
+const router = express.Router();
+
+const FABRICATION_ALLOWED_SUBROLES = new Set([
+  'lab_president',
+  'lab_vice_president',
+  'finance_manager',
+]);
+
+function normalizeSubrole(value) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+}
+
+function canManageFabricationOrders(user) {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (user.role !== 'team_member' || !Array.isArray(user.subroles)) return false;
+  return user.subroles.some((subrole) => FABRICATION_ALLOWED_SUBROLES.has(normalizeSubrole(subrole)));
+}
+
+const requireFabricationManager = (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({ success: false, message: 'Authentication required' });
+  }
+  if (!canManageFabricationOrders(req.user)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Access denied. Requires Admin, President, Vice-President, or Finance Manager role.',
+    });
+  }
+  next();
+};
+
+const fabricationManagersOnly = [verifyToken, requireFabricationManager];
+
+const orderSubmitLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: () => process.env.DISABLE_RATE_LIMIT === 'true' || process.env.NODE_ENV === 'test',
+  message: { success: false, message: 'Too many order requests. Please try again later.' },
+});
+
+function getTokenEncryptionKey() {
+  const secret = process.env.JWT_SECRET || 'newtonbotics-fabrication-dev-key';
+  return crypto.createHash('sha256').update(secret).digest();
+}
+
+function hashTrackingToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
+function encryptTrackingToken(token) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getTokenEncryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(String(token), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptTrackingToken(payload) {
+  if (!payload || typeof payload !== 'string') return '';
+  const parts = payload.split(':');
+  if (parts.length !== 3) return '';
+  try {
+    const iv = Buffer.from(parts[0], 'hex');
+    const tag = Buffer.from(parts[1], 'hex');
+    const encrypted = Buffer.from(parts[2], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getTokenEncryptionKey(), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+function generateOrderReference() {
+  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const randomPart = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `NB-ORD-${datePart}-${randomPart}`;
+}
+
+function actorName(user) {
+  if (!user) return 'System';
+  const full = `${user.firstName || ''} ${user.lastName || ''}`.trim();
+  return full || user.email || String(user._id || user.id || 'Admin');
+}
+
+function validated(req) {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) throw validationErrorHandler(errors);
+}
+
+async function getPaymentConfig() {
+  const envQr = (process.env.FABRICATION_PAYMENT_QR_URL || '').trim();
+  const envInstructions = (process.env.FABRICATION_PAYMENT_INSTRUCTIONS || '').trim();
+  let dbQr = '';
+  let dbInstructions = '';
+  try {
+    const settings = await AdminSettings.getOrCreateGlobalSettings();
+    dbQr = (settings?.fabrication?.paymentQrUrl || '').trim();
+    dbInstructions = (settings?.fabrication?.paymentInstructions || '').trim();
+  } catch (err) {
+    logger.warn('Could not read fabrication payment config from AdminSettings:', err?.message);
+  }
+  return {
+    paymentQrUrl: dbQr || envQr,
+    paymentInstructions:
+      dbInstructions ||
+      envInstructions ||
+      'Scan the QR code to pay the quoted amount and include your Order Reference in the payment remarks.',
+  };
+}
+
+function toPublicTrackingView(order) {
+  return {
+    orderReference: order.orderReference,
+    serviceType: order.serviceType,
+    modelName: order.modelName,
+    modelHeightCm: order.modelHeightCm ?? null,
+    engravingDimensions: order.engravingDimensions || '',
+    engravingImages: Array.isArray(order.engravingImages) ? order.engravingImages : [],
+    totalEngravingQuantity: order.totalEngravingQuantity ?? 0,
+    colourCount: order.colourCount ?? 1,
+    selectedColours: Array.isArray(order.selectedColours) ? order.selectedColours : [],
+    status: order.status,
+    statusReason: order.statusReason || '',
+    quotedAmount: order.quotedAmount ?? null,
+    pricingBreakdown: order.pricingBreakdown || null,
+    paymentStatus: order.paymentStatus,
+    paymentConfirmedAt: order.paymentConfirmedAt || null,
+    estimatedDeliveryDate: order.estimatedDeliveryDate || null,
+    completedAt: order.completedAt || null,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+  };
+}
+
+const createOrderValidators = [
+  body('customerName').isString().trim().isLength({ min: 2, max: 120 }).withMessage('Full name is required'),
+  body('customerPhone')
+    .isString()
+    .trim()
+    .matches(/^[+]?[0-9\s\-()]{7,20}$/)
+    .withMessage('Valid mobile number is required'),
+  body('customerEmail').isEmail().normalizeEmail().isLength({ max: 254 }).withMessage('Valid email address is required'),
+  body('serviceType').isIn(['3d_printing', 'laser_engraving']).withMessage('Valid service type is required'),
+  body('modelName').optional({ nullable: true, checkFalsy: true }).isString().trim().isLength({ min: 2, max: 200 }),
+  body('modelUrl')
+    .optional({ nullable: true, checkFalsy: true })
+    .isString()
+    .trim()
+    .isURL({ protocols: ['http', 'https'], require_protocol: true })
+    .isLength({ max: 1000 }),
+  body('modelHeightCm')
+    .optional({ nullable: true, checkFalsy: true })
+    .isFloat({ min: 0.1, max: 500 })
+    .toFloat(),
+  body('engravingDimensions').optional({ nullable: true }).isString().trim().isLength({ max: 120 }),
+  body('engravingImages').optional().isArray({ min: 1, max: 20 }),
+  body('colourCount').optional({ nullable: true }).isInt({ min: 1, max: 20 }).toInt(),
+  body('selectedColours').optional().isArray({ max: 20 }),
+  body('selectedColours.*').optional().isString().trim().isLength({ min: 1, max: 50 }),
+  body('additionalInstructions').optional({ nullable: true }).isString().trim().isLength({ max: 2000 }),
+  body('modelNotes').optional({ nullable: true }).isString().trim().isLength({ max: 2000 }),
+];
+
+// Public: Get rate card
+router.get('/rate-card', (_req, res) => {
+  res.json({ success: true, data: getRateCard() });
+});
+
+// Public: Submit a new fabrication order
+router.post(
+  '/',
+  orderSubmitLimiter,
+  createOrderValidators,
+  asyncHandler(async (req, res) => {
+    validated(req);
+
+    const {
+      customerName,
+      customerPhone,
+      customerEmail,
+      serviceType,
+      modelName,
+      modelUrl,
+      modelHeightCm,
+      engravingDimensions,
+      engravingImages,
+      colourCount,
+      selectedColours,
+      additionalInstructions,
+      modelNotes,
+    } = req.body;
+
+    if (serviceType === '3d_printing') {
+      if (!modelName || !String(modelName).trim()) {
+        return res.status(400).json({ success: false, message: 'Model name is required for 3D printing orders' });
+      }
+      if (!modelUrl || !String(modelUrl).trim()) {
+        return res.status(400).json({ success: false, message: 'Model URL is required for 3D printing orders' });
+      }
+      if (!modelHeightCm || Number(modelHeightCm) <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Model height in centimetres is required for 3D printing orders',
+        });
+      }
+    }
+
+    let computedEngraving = { items: [], totalQuantity: 0 };
+    if (serviceType === 'laser_engraving') {
+      if (!Array.isArray(engravingImages) || engravingImages.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'At least one engraving image with quantity is required',
+        });
+      }
+      const DISALLOWED_FILE_EXT = /\.(exe|bat|cmd|sh|js|mjs|html|htm|php|py|zip|rar)$/i;
+      for (const entry of engravingImages) {
+        const fname = typeof entry?.fileName === 'string' ? entry.fileName.trim() : '';
+        if (DISALLOWED_FILE_EXT.test(fname)) {
+          return res.status(400).json({
+            success: false,
+            message: `Unsupported file type for "${fname}". Upload PNG, JPG, WEBP, GIF, or SVG images.`,
+          });
+        }
+      }
+      try {
+        computedEngraving = calculateLaserEngravingPrice(engravingImages);
+      } catch (err) {
+        return res.status(400).json({ success: false, message: err.message });
+      }
+    }
+
+    const normalizedColours = Array.isArray(selectedColours)
+      ? Array.from(new Set(selectedColours.map((c) => String(c).trim()).filter(Boolean)))
+      : [];
+
+    const effectiveColourCount =
+      serviceType === '3d_printing'
+        ? Math.max(Number(colourCount || 1), normalizedColours.length || 1)
+        : 1;
+
+    const resolvedModelName =
+      (typeof modelName === 'string' && modelName.trim()) ||
+      (computedEngraving.items.length
+        ? computedEngraving.items.length === 1
+          ? computedEngraving.items[0].fileName
+          : `${computedEngraving.items[0].fileName} (+${computedEngraving.items.length - 1} more)`
+        : 'Laser Engraving Order');
+    const resolvedModelUrl =
+      (typeof modelUrl === 'string' && modelUrl.trim()) ||
+      (computedEngraving.items[0]?.imageUrl || '');
+
+    const trackingToken = crypto.randomBytes(32).toString('hex');
+    const trackingTokenHash = hashTrackingToken(trackingToken);
+    const trackingTokenEncrypted = encryptTrackingToken(trackingToken);
+    const orderReference = generateOrderReference();
+
+    const order = await FabricationOrder.create({
+      orderReference,
+      trackingTokenHash,
+      trackingTokenEncrypted,
+      customerName,
+      customerPhone,
+      customerEmail,
+      serviceType,
+      modelName: resolvedModelName,
+      modelUrl: resolvedModelUrl,
+      modelHeightCm: modelHeightCm || undefined,
+      engravingDimensions: serviceType === 'laser_engraving' ? engravingDimensions || '' : '',
+      engravingImages: serviceType === 'laser_engraving' ? computedEngraving.items : [],
+      totalEngravingQuantity: serviceType === 'laser_engraving' ? computedEngraving.totalQuantity : 0,
+      colourCount: effectiveColourCount,
+      selectedColours: serviceType === '3d_printing' ? normalizedColours : [],
+      additionalInstructions: additionalInstructions || '',
+      modelNotes: modelNotes || '',
+      status: 'Pending Review',
+      paymentStatus: 'unpaid',
+      auditHistory: [
+        {
+          action: 'order_submitted',
+          toStatus: 'Pending Review',
+          note: 'Order submitted by customer',
+          changedByName: customerName,
+        },
+      ],
+    });
+
+    let emailSent = false;
+    try {
+      const emailResult = await sendFabricationOrderReceivedEmail({ order, trackingToken });
+      emailSent = Boolean(emailResult?.sent);
+    } catch (err) {
+      logger.error('Failed sending order received email:', err);
+    }
+
+    res.status(201).json({
+      success: true,
+      message: 'Order submitted successfully',
+      data: {
+        orderReference: order.orderReference,
+        trackingToken,
+        status: order.status,
+        serviceType: order.serviceType,
+        modelName: order.modelName,
+        createdAt: order.createdAt,
+        emailSent,
+      },
+    });
+  })
+);
+
+// Public: Track order using secure token
+router.get(
+  '/track/:token',
+  [
+    param('token')
+      .isString()
+      .matches(/^[a-f0-9]{64}$/i)
+      .withMessage('Invalid tracking token format'),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const normalizedToken = String(req.params.token || '').trim().toLowerCase();
+    const trackingTokenHash = hashTrackingToken(normalizedToken);
+    const order = await FabricationOrder.findOne({ trackingTokenHash });
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+    res.json({ success: true, data: { order: toPublicTrackingView(order) } });
+  })
+);
+
+// Admin: Get and update payment QR configuration
+router.get(
+  '/admin/payment-config',
+  ...fabricationManagersOnly,
+  asyncHandler(async (_req, res) => {
+    const config = await getPaymentConfig();
+    res.json({ success: true, data: config });
+  })
+);
+
+router.put(
+  '/admin/payment-config',
+  ...fabricationManagersOnly,
+  [
+    body('paymentQrUrl')
+      .optional({ nullable: true, checkFalsy: true })
+      .isURL({ protocols: ['http', 'https'], require_protocol: true })
+      .isLength({ max: 1000 }),
+    body('paymentInstructions').optional({ nullable: true }).isString().trim().isLength({ max: 2000 }),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const settings = await AdminSettings.getOrCreateGlobalSettings();
+    settings.fabrication = settings.fabrication || {};
+    if (Object.prototype.hasOwnProperty.call(req.body, 'paymentQrUrl')) {
+      settings.fabrication.paymentQrUrl = typeof req.body.paymentQrUrl === 'string' ? req.body.paymentQrUrl.trim() : '';
+    }
+    if (Object.prototype.hasOwnProperty.call(req.body, 'paymentInstructions')) {
+      settings.fabrication.paymentInstructions = typeof req.body.paymentInstructions === 'string' ? req.body.paymentInstructions.trim() : '';
+    }
+    settings.updatedBy = req.user._id || req.user.id;
+    await settings.save();
+    res.json({ success: true, data: await getPaymentConfig() });
+  })
+);
+
+// Admin: List fabrication orders
+router.get(
+  '/admin',
+  ...fabricationManagersOnly,
+  asyncHandler(async (req, res) => {
+    const filter = {};
+    if (req.query.status && FabricationOrder.ORDER_STATUSES.includes(req.query.status)) {
+      filter.status = req.query.status;
+    }
+    if (req.query.serviceType && FabricationOrder.SERVICE_TYPES.includes(req.query.serviceType)) {
+      filter.serviceType = req.query.serviceType;
+    }
+    if (typeof req.query.q === 'string' && req.query.q.trim()) {
+      const escaped = req.query.q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      filter.$or = [{ orderReference: regex }, { modelName: regex }, { customerName: regex }];
+    }
+    const items = await FabricationOrder.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(200);
+    res.json({ success: true, data: { items } });
+  })
+);
+
+// Admin: Get single order detail
+router.get(
+  '/admin/:id',
+  ...fabricationManagersOnly,
+  [param('id').isMongoId()],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const item = await FabricationOrder.findById(req.params.id);
+    if (!item) throw notFoundErrorHandler('Fabrication order');
+    res.json({ success: true, data: { item } });
+  })
+);
+
+// Admin: Calculate quotation, approve order, and send payment request email
+router.post(
+  '/admin/:id/quote',
+  ...fabricationManagersOnly,
+  [
+    param('id').isMongoId(),
+    body('estimatedWeightGrams').optional({ nullable: true }).isFloat({ min: 0.1, max: 100000 }).toFloat(),
+    body('estimatedPrintTimeHours').optional({ nullable: true }).isInt({ min: 0, max: 1000 }).toInt(),
+    body('estimatedPrintTimeMinutes').optional({ nullable: true }).isInt({ min: 0, max: 59 }).toInt(),
+    body('estimatedTotalPrintMinutes').optional({ nullable: true }).isInt({ min: 0, max: 60000 }).toInt(),
+    body('estimatedPrintHours').optional({ nullable: true }).isFloat({ min: 0, max: 1000 }).toFloat(),
+    body('internalNotes').optional({ nullable: true }).isString().trim().isLength({ max: 2000 }),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const existing = await FabricationOrder.findById(req.params.id).select('+trackingTokenEncrypted');
+    if (!existing) throw notFoundErrorHandler('Fabrication order');
+    if (existing.status !== 'Pending Review') {
+      return res.status(409).json({
+        success: false,
+        message: `Cannot quote order from status "${existing.status}". Order must be in "Pending Review".`,
+      });
+    }
+
+    let breakdown;
+    try {
+      breakdown = calculateOrderQuotation({
+        serviceType: existing.serviceType,
+        weightGrams: req.body.estimatedWeightGrams,
+        printTimeHours: req.body.estimatedPrintTimeHours,
+        printTimeMinutes: req.body.estimatedPrintTimeMinutes,
+        totalPrintMinutes: req.body.estimatedTotalPrintMinutes,
+        printHours: req.body.estimatedPrintHours,
+        colourCount: existing.colourCount || 1,
+        engravingImages: existing.engravingImages || [],
+      });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+
+    const now = new Date();
+    const userId = req.user._id || req.user.id;
+    const managerName = actorName(req.user);
+
+    const updated = await FabricationOrder.findOneAndUpdate(
+      { _id: req.params.id, status: 'Pending Review' },
+      {
+        $set: {
+          estimatedWeightGrams:
+            existing.serviceType === '3d_printing' ? req.body.estimatedWeightGrams : undefined,
+          estimatedPrintTimeHours:
+            existing.serviceType === '3d_printing' ? breakdown.printTimeHours : undefined,
+          estimatedPrintTimeMinutes:
+            existing.serviceType === '3d_printing' ? breakdown.printTimeMinutes : undefined,
+          estimatedTotalPrintMinutes:
+            existing.serviceType === '3d_printing' ? breakdown.totalMinutes : undefined,
+          estimatedPrintHours:
+            existing.serviceType === '3d_printing'
+              ? Math.round((breakdown.totalMinutes / 60) * 100) / 100
+              : undefined,
+          quotedAmount: breakdown.total,
+          pricingBreakdown: breakdown,
+          quotedAt: now,
+          quotedBy: userId,
+          status: 'Awaiting Payment',
+          paymentStatus: 'unpaid',
+          ...(typeof req.body.internalNotes === 'string' ? { internalNotes: req.body.internalNotes } : {}),
+        },
+        $push: {
+          auditHistory: {
+            action: 'order_quoted',
+            fromStatus: 'Pending Review',
+            toStatus: 'Awaiting Payment',
+            quotedAmount: breakdown.total,
+            note: `Quotation approved: ₹${breakdown.total}`,
+            changedBy: userId,
+            changedByName: managerName,
+            changedAt: now,
+          },
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!updated) {
+      return res.status(409).json({
+        success: false,
+        message: 'Order status changed concurrently; refresh and try again.',
+      });
+    }
+
+    let emailSent = false;
+    try {
+      const paymentConfig = await getPaymentConfig();
+      const trackingToken = decryptTrackingToken(existing.trackingTokenEncrypted);
+      const emailResult = await sendFabricationQuotationEmail({
+        order: updated,
+        trackingToken,
+        paymentQrUrl: paymentConfig.paymentQrUrl,
+        paymentInstructions: paymentConfig.paymentInstructions,
+      });
+      emailSent = Boolean(emailResult?.sent);
+    } catch (err) {
+      logger.error('Failed sending quotation email:', err);
+    }
+
+    res.json({ success: true, data: { item: updated, emailSent } });
+  })
+);
+
+// Admin: Manually confirm payment receipt
+router.post(
+  '/admin/:id/confirm-payment',
+  ...fabricationManagersOnly,
+  [
+    param('id').isMongoId(),
+    body('paymentReference').optional({ nullable: true }).isString().trim().isLength({ max: 120 }),
+    body('note').optional({ nullable: true }).isString().trim().isLength({ max: 500 }),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const existing = await FabricationOrder.findById(req.params.id).select('+trackingTokenEncrypted');
+    if (!existing) throw notFoundErrorHandler('Fabrication order');
+    if (existing.paymentStatus === 'paid' || existing.status === 'Payment Received') {
+      return res.status(409).json({
+        success: false,
+        message: 'Payment has already been confirmed for this order.',
+      });
+    }
+    if (existing.status !== 'Awaiting Payment') {
+      return res.status(409).json({
+        success: false,
+        message: `Cannot confirm payment while order is "${existing.status}". Order must be "Awaiting Payment".`,
+      });
+    }
+
+    const now = new Date();
+    const estimatedDeliveryDate = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const userId = req.user._id || req.user.id;
+    const managerName = actorName(req.user);
+
+    const updated = await FabricationOrder.findOneAndUpdate(
+      { _id: req.params.id, status: 'Awaiting Payment', paymentStatus: 'unpaid' },
+      {
+        $set: {
+          status: 'Payment Received',
+          paymentStatus: 'paid',
+          paymentConfirmedAt: now,
+          paymentConfirmedBy: userId,
+          paymentReference: req.body.paymentReference || '',
+          estimatedDeliveryDate,
+        },
+        $push: {
+          auditHistory: {
+            action: 'payment_confirmed',
+            fromStatus: 'Awaiting Payment',
+            toStatus: 'Payment Received',
+            note: req.body.note || 'Payment receipt manually confirmed',
+            changedBy: userId,
+            changedByName: managerName,
+            changedAt: now,
+          },
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!updated) {
+      return res.status(409).json({
+        success: false,
+        message: 'Payment confirmation conflicted with a concurrent update.',
+      });
+    }
+
+    let emailSent = false;
+    try {
+      const trackingToken = decryptTrackingToken(existing.trackingTokenEncrypted);
+      const emailResult = await sendFabricationPaymentConfirmedEmail({
+        order: updated,
+        trackingToken,
+      });
+      emailSent = Boolean(emailResult?.sent);
+    } catch (err) {
+      logger.error('Failed sending payment confirmation email:', err);
+    }
+
+    res.json({ success: true, data: { item: updated, emailSent } });
+  })
+);
+
+// Admin: Transition order status (Processing, Completed, Rejected, Cancelled)
+router.post(
+  '/admin/:id/status',
+  ...fabricationManagersOnly,
+  [
+    param('id').isMongoId(),
+    body('status').isIn(['Processing', 'Completed', 'Rejected', 'Cancelled']),
+    body('reason').optional({ nullable: true }).isString().trim().isLength({ max: 500 }),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const { status: targetStatus, reason = '' } = req.body;
+    const existing = await FabricationOrder.findById(req.params.id).select('+trackingTokenEncrypted');
+    if (!existing) throw notFoundErrorHandler('Fabrication order');
+
+    if (targetStatus === 'Processing' && existing.paymentStatus !== 'paid') {
+      return res.status(409).json({
+        success: false,
+        message: 'Order cannot enter Processing before payment receipt is confirmed.',
+      });
+    }
+
+    const allowedSourceByTarget = {
+      Processing: ['Payment Received'],
+      Completed: ['Processing'],
+      Rejected: ['Pending Review', 'Awaiting Payment'],
+      Cancelled: ['Pending Review', 'Awaiting Payment'],
+    };
+
+    const allowedSources = allowedSourceByTarget[targetStatus] || [];
+    if (!allowedSources.includes(existing.status)) {
+      return res.status(409).json({
+        success: false,
+        message: `Invalid transition from "${existing.status}" to "${targetStatus}".`,
+      });
+    }
+
+    if ((targetStatus === 'Rejected' || targetStatus === 'Cancelled') && !String(reason).trim()) {
+      return res.status(400).json({
+        success: false,
+        message: `A reason is required when marking an order as ${targetStatus}.`,
+      });
+    }
+
+    const now = new Date();
+    const userId = req.user._id || req.user.id;
+    const managerName = actorName(req.user);
+
+    const queryFilter = { _id: req.params.id, status: existing.status };
+    if (targetStatus === 'Processing' || targetStatus === 'Completed') {
+      queryFilter.paymentStatus = 'paid';
+    }
+
+    const updated = await FabricationOrder.findOneAndUpdate(
+      queryFilter,
+      {
+        $set: {
+          status: targetStatus,
+          ...(reason ? { statusReason: reason } : {}),
+          ...(targetStatus === 'Completed' ? { completedAt: now } : {}),
+        },
+        $push: {
+          auditHistory: {
+            action: `status_${targetStatus.toLowerCase()}`,
+            fromStatus: existing.status,
+            toStatus: targetStatus,
+            note: reason || `Status updated to ${targetStatus}`,
+            changedBy: userId,
+            changedByName: managerName,
+            changedAt: now,
+          },
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!updated) {
+      return res.status(409).json({
+        success: false,
+        message: 'Order status changed concurrently; refresh and try again.',
+      });
+    }
+
+    let emailSent = false;
+    try {
+      const trackingToken = decryptTrackingToken(existing.trackingTokenEncrypted);
+      const emailResult = await sendFabricationStatusEmail({
+        order: updated,
+        trackingToken,
+        statusLabel: targetStatus,
+        reason,
+      });
+      emailSent = Boolean(emailResult?.sent);
+    } catch (err) {
+      logger.error('Failed sending status update email:', err);
+    }
+
+    res.json({ success: true, data: { item: updated, emailSent } });
+  })
+);
+
+module.exports = router;
+module.exports.canManageFabricationOrders = canManageFabricationOrders;
+module.exports.hashTrackingToken = hashTrackingToken;
