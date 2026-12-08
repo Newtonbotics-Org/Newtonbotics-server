@@ -1,0 +1,450 @@
+const express = require('express');
+const request = require('supertest');
+const { errorHandler } = require('../../src/middleware/errorHandler');
+const {
+  calculate3DPrintingPrice,
+  calculateLaserEngravingPrice,
+} = require('../../src/services/fabricationPricingService');
+
+jest.mock('../../src/middleware/auth', () => ({
+  verifyToken: (req, res, next) => {
+    if (!req.headers.authorization) return res.status(401).json({ success: false });
+    const subrolesHeader = req.headers['x-test-subroles'];
+    req.user = {
+      id: '507f1f77bcf86cd799439099',
+      _id: '507f1f77bcf86cd799439099',
+      firstName: 'Test',
+      lastName: 'Manager',
+      role: req.headers['x-test-role'] || 'team_member',
+      subroles: typeof subrolesHeader === 'string' && subrolesHeader.trim()
+        ? subrolesHeader.split(',').map((s) => s.trim())
+        : [],
+    };
+    next();
+  },
+}));
+
+const mockStore = new Map();
+
+jest.mock('../../src/models/FabricationOrder', () => {
+  const ORDER_STATUSES = [
+    'Pending Review',
+    'Awaiting Payment',
+    'Payment Received',
+    'Processing',
+    'Completed',
+    'Rejected',
+    'Cancelled',
+  ];
+  const SERVICE_TYPES = ['3d_printing', 'laser_engraving'];
+
+  function makeQuery(result) {
+    const q = {
+      select: jest.fn(() => q),
+      sort: jest.fn(() => q),
+      limit: jest.fn(() => q),
+      then(resolve) {
+        resolve(result);
+      },
+    };
+    return q;
+  }
+
+  return {
+    ORDER_STATUSES,
+    SERVICE_TYPES,
+    create: jest.fn(async (doc) => {
+      const id = `507f1f77bcf86cd7994390${String(mockStore.size + 10).padStart(2, '0')}`;
+      const record = {
+        _id: id,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        ...doc,
+      };
+      mockStore.set(id, record);
+      return record;
+    }),
+    find: jest.fn(() => makeQuery(Array.from(mockStore.values()))),
+    findById: jest.fn((id) => makeQuery(mockStore.get(id) || null)),
+    findOne: jest.fn((filter) => {
+      const found = Array.from(mockStore.values()).find(
+        (item) => item.trackingTokenHash === filter.trackingTokenHash
+      );
+      return makeQuery(found || null);
+    }),
+    findOneAndUpdate: jest.fn(async (filter, update) => {
+      const existing = mockStore.get(filter._id);
+      if (!existing) return null;
+      if (filter.status) {
+        if (typeof filter.status === 'string' && existing.status !== filter.status) return null;
+        if (filter.status.$in && !filter.status.$in.includes(existing.status)) return null;
+      }
+      if (filter.paymentStatus && existing.paymentStatus !== filter.paymentStatus) return null;
+      const next = {
+        ...existing,
+        ...(update.$set || {}),
+        auditHistory: [
+          ...(existing.auditHistory || []),
+          ...(update.$push?.auditHistory ? [update.$push.auditHistory] : []),
+        ],
+        updatedAt: new Date(),
+      };
+      mockStore.set(filter._id, next);
+      return next;
+    }),
+  };
+});
+
+jest.mock('../../src/models/AdminSettings', () => ({
+  getOrCreateGlobalSettings: jest.fn(async () => ({
+    fabrication: {
+      paymentQrUrl: 'https://res.cloudinary.com/demo/payment-qr.png',
+      paymentInstructions: 'Pay via UPI and include order ref',
+    },
+    save: jest.fn(async () => {}),
+  })),
+}));
+
+jest.mock('../../src/services/emailService', () => ({
+  sendFabricationOrderReceivedEmail: jest.fn(async () => ({ sent: true })),
+  sendFabricationQuotationEmail: jest.fn(async () => ({ sent: true })),
+  sendFabricationPaymentConfirmedEmail: jest.fn(async () => ({ sent: true })),
+  sendFabricationStatusEmail: jest.fn(async () => ({ sent: true })),
+}));
+
+const emailService = require('../../src/services/emailService');
+const fabricationRouter = require('../../src/routes/fabricationOrders');
+
+function createApp() {
+  const app = express();
+  app.use(express.json());
+  app.use('/api/fabrication-orders', fabricationRouter);
+  app.use(errorHandler);
+  return app;
+}
+
+describe('Fabrication Pricing Rules', () => {
+  test('calculates minute-based print time charges accurately across all examples', () => {
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 0, printTimeMinutes: 30, colourCount: 1 }).timeCharge).toBe(0);
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 0, colourCount: 1 }).timeCharge).toBe(0);
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 1, colourCount: 1 }).timeCharge).toBe(0.25);
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 30, colourCount: 1 }).timeCharge).toBe(7.5);
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 2, printTimeMinutes: 0, colourCount: 1 }).timeCharge).toBe(15);
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 6, printTimeMinutes: 32, colourCount: 1 }).timeCharge).toBe(83);
+
+    const exactExample = calculate3DPrintingPrice({
+      weightGrams: 80,
+      printTimeHours: 6,
+      printTimeMinutes: 32,
+      colourCount: 1,
+    });
+    expect(exactExample.baseCharge).toBe(50);
+    expect(exactExample.weightCharge).toBe(112);
+    expect(exactExample.timeCharge).toBe(83);
+    expect(exactExample.colourCharge).toBe(0);
+    expect(exactExample.totalMinutes).toBe(392);
+    expect(exactExample.freeMinutes).toBe(60);
+    expect(exactExample.billableMinutes).toBe(332);
+    expect(exactExample.total).toBe(245);
+
+    // Allows 0 hours and 0 minutes
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 0, printTimeMinutes: 0, colourCount: 1 }).total).toBe(64);
+  });
+
+  test('rounds final rupee totals to nearest rupee and rejects invalid hours or minutes', () => {
+    // 10g (14) + 50 + 1h1m (0.25) = 64.25 -> 64
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 1, colourCount: 1 }).total).toBe(64);
+    // 10g (14) + 50 + 1h2m (0.50) = 64.50 -> 65
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 2, colourCount: 1 }).total).toBe(65);
+    // 10.5g -> 14.7 + 50 = 64.7 -> rounds to 65
+    expect(calculate3DPrintingPrice({ weightGrams: 10.5, printTimeHours: 1, printTimeMinutes: 0, colourCount: 1 }).total).toBe(65);
+
+    // Invalid minutes & hours
+    expect(() => calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: -1 })).toThrow();
+    expect(() => calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 60 })).toThrow();
+    expect(() => calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 1.5 })).toThrow();
+    expect(() => calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: -1, printTimeMinutes: 0 })).toThrow();
+    expect(() => calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1.5, printTimeMinutes: 0 })).toThrow();
+  });
+
+  test('calculates fixed ₹80 for laser engraving', () => {
+    expect(calculateLaserEngravingPrice().total).toBe(80);
+  });
+});
+
+describe('Fabrication Orders API & Workflow', () => {
+  beforeEach(() => {
+    mockStore.clear();
+    jest.clearAllMocks();
+    emailService.sendFabricationOrderReceivedEmail.mockResolvedValue({ sent: true });
+    emailService.sendFabricationQuotationEmail.mockResolvedValue({ sent: true });
+    emailService.sendFabricationPaymentConfirmedEmail.mockResolvedValue({ sent: true });
+    emailService.sendFabricationStatusEmail.mockResolvedValue({ sent: true });
+  });
+
+  test('public submission succeeds without login, ignores mass assignment, and masks PII on tracking', async () => {
+    const app = createApp();
+    const res = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Aarush Gupta',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'aarush@example.com',
+      serviceType: '3d_printing',
+      modelName: 'Rover Wheel',
+      modelUrl: 'https://makerworld.com/en/models/12345',
+      modelHeightCm: 10,
+      colourCount: 2,
+      selectedColours: ['Black', 'Red'],
+      status: 'Completed',
+      quotedAmount: 1,
+    });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.status).toBe('Pending Review');
+    expect(res.body.data.trackingToken).toMatch(/^[a-f0-9]{64}$/);
+    expect(res.body.data.orderReference).toMatch(/^NB-ORD-/);
+
+    const trackRes = await request(app).get(`/api/fabrication-orders/track/${res.body.data.trackingToken}`);
+    expect(trackRes.status).toBe(200);
+    expect(trackRes.body.data.order.orderReference).toBe(res.body.data.orderReference);
+    expect(trackRes.body.data.order.customerEmail).toBeUndefined();
+    expect(trackRes.body.data.order.customerPhone).toBeUndefined();
+    expect(trackRes.body.data.order.internalNotes).toBeUndefined();
+    expect(trackRes.body.data.order.trackingTokenHash).toBeUndefined();
+
+    const wrongToken = '0'.repeat(64);
+    expect((await request(app).get(`/api/fabrication-orders/track/${wrongToken}`)).status).toBe(404);
+    expect((await request(app).get('/api/fabrication-orders/track/bad-token')).status).toBe(400);
+  });
+
+  test('rejects invalid customer info, unsafe model URLs, and handles email failure without corrupting order', async () => {
+    const app = createApp();
+    const badUrl = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Test User',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'test@example.com',
+      serviceType: 'laser_engraving',
+      modelName: 'Keychain',
+      modelUrl: 'javascript:alert(1)',
+    });
+    expect(badUrl.status).toBe(400);
+
+    emailService.sendFabricationOrderReceivedEmail.mockRejectedValueOnce(new Error('SMTP down'));
+    const okEngraving = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Test User',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'test@example.com',
+      serviceType: 'laser_engraving',
+      engravingImages: [
+        {
+          imageUrl: 'https://res.cloudinary.com/demo/image/upload/v1/keychain.png',
+          fileName: 'keychain.png',
+          quantity: 2,
+        },
+      ],
+    });
+    expect(okEngraving.status).toBe(201);
+    expect(okEngraving.body.data.emailSent).toBe(false);
+    expect(okEngraving.body.data.status).toBe('Pending Review');
+
+    const okTrack = await request(app).get(`/api/fabrication-orders/track/${okEngraving.body.data.trackingToken}`);
+    expect(okTrack.status).toBe(200);
+    expect(okTrack.body.data.order.totalEngravingQuantity).toBe(2);
+    expect(okTrack.body.data.order.engravingImages[0].lineTotal).toBe(160);
+  });
+
+  test('enforces allowed and denied roles on admin order endpoints', async () => {
+    const app = createApp();
+    expect((await request(app).get('/api/fabrication-orders/admin')).status).toBe(401);
+
+    for (const denied of ['event_manager', 'project_manager', 'social_media_manager', 'inventory_management', '']) {
+      const res = await request(app)
+        .get('/api/fabrication-orders/admin')
+        .set('Authorization', 'Bearer tok')
+        .set('x-test-role', 'team_member')
+        .set('x-test-subroles', denied);
+      expect(res.status).toBe(403);
+    }
+
+    for (const allowed of [
+      { role: 'admin', subroles: '' },
+      { role: 'team_member', subroles: 'lab_president' },
+      { role: 'team_member', subroles: 'lab_vice_president' },
+      { role: 'team_member', subroles: 'finance_manager' },
+    ]) {
+      const res = await request(app)
+        .get('/api/fabrication-orders/admin')
+        .set('Authorization', 'Bearer tok')
+        .set('x-test-role', allowed.role)
+        .set('x-test-subroles', allowed.subroles);
+      expect(res.status).toBe(200);
+    }
+  });
+
+  test('enforces strict workflow: no Processing before payment, +7 day delivery on payment, no duplicate confirmation', async () => {
+    const app = createApp();
+    const createRes = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Riya Sharma',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'riya@example.com',
+      serviceType: '3d_printing',
+      modelName: 'Bracket',
+      modelUrl: 'https://makerworld.com/en/models/99',
+      modelHeightCm: 8,
+      colourCount: 2,
+      selectedColours: ['Black', 'Blue'],
+    });
+    const orderId = Array.from(mockStore.keys())[0];
+    expect(createRes.status).toBe(201);
+
+    // Cannot enter Processing before payment
+    const earlyProcess = await request(app)
+      .post(`/api/fabrication-orders/admin/${orderId}/status`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'team_member')
+      .set('x-test-subroles', 'finance_manager')
+      .send({ status: 'Processing' });
+    expect(earlyProcess.status).toBe(409);
+
+    // Reject invalid hours/minutes on quote endpoint
+    const badMinQuote = await request(app)
+      .post(`/api/fabrication-orders/admin/${orderId}/quote`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'team_member')
+      .set('x-test-subroles', 'lab_president')
+      .send({ estimatedWeightGrams: 50, estimatedPrintTimeHours: 1, estimatedPrintTimeMinutes: 60 });
+    expect(badMinQuote.status).toBe(400);
+
+    // Quote (50g, 3h 0m, 2 colours -> ₹180)
+    const quoteRes = await request(app)
+      .post(`/api/fabrication-orders/admin/${orderId}/quote`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'team_member')
+      .set('x-test-subroles', 'lab_president')
+      .send({ estimatedWeightGrams: 50, estimatedPrintTimeHours: 3, estimatedPrintTimeMinutes: 0 });
+    expect(quoteRes.status).toBe(200);
+    expect(quoteRes.body.data.item.quotedAmount).toBe(180);
+    expect(quoteRes.body.data.item.pricingBreakdown.totalMinutes).toBe(180);
+    expect(quoteRes.body.data.item.pricingBreakdown.billableMinutes).toBe(120);
+    expect(quoteRes.body.data.item.status).toBe('Awaiting Payment');
+    expect(quoteRes.body.data.item.paymentStatus).toBe('unpaid');
+
+    // Confirm payment -> sets +7 days delivery date
+    const payRes = await request(app)
+      .post(`/api/fabrication-orders/admin/${orderId}/confirm-payment`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'team_member')
+      .set('x-test-subroles', 'finance_manager')
+      .send({ paymentReference: 'UPI-12345' });
+    expect(payRes.status).toBe(200);
+    expect(payRes.body.data.item.status).toBe('Payment Received');
+    expect(payRes.body.data.item.paymentStatus).toBe('paid');
+    const diffDays =
+      (new Date(payRes.body.data.item.estimatedDeliveryDate).getTime() -
+        new Date(payRes.body.data.item.paymentConfirmedAt).getTime()) /
+      (24 * 60 * 60 * 1000);
+    expect(diffDays).toBeGreaterThanOrEqual(7);
+
+    // Duplicate payment confirmation rejected
+    const dupPay = await request(app)
+      .post(`/api/fabrication-orders/admin/${orderId}/confirm-payment`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'admin')
+      .send({});
+    expect(dupPay.status).toBe(409);
+
+    // Processing -> Completed
+    const procRes = await request(app)
+      .post(`/api/fabrication-orders/admin/${orderId}/status`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'admin')
+      .send({ status: 'Processing' });
+    expect(procRes.status).toBe(200);
+    expect(procRes.body.data.item.status).toBe('Processing');
+
+    const compRes = await request(app)
+      .post(`/api/fabrication-orders/admin/${orderId}/status`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'admin')
+      .send({ status: 'Completed' });
+    expect(compRes.status).toBe(200);
+    expect(compRes.body.data.item.status).toBe('Completed');
+  });
+
+  test('supports multi-image laser engraving with server-calculated ₹80/item pricing and rejects invalid payloads', async () => {
+    const app = createApp();
+
+    // Reject empty engravingImages
+    const emptyRes = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Ananya',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'ananya@example.com',
+      serviceType: 'laser_engraving',
+      engravingImages: [],
+    });
+    expect(emptyRes.status).toBe(400);
+
+    // Reject disallowed executable file extension
+    const exeRes = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Ananya',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'ananya@example.com',
+      serviceType: 'laser_engraving',
+      engravingImages: [
+        { imageUrl: 'https://res.cloudinary.com/demo/image/upload/v1/payload.exe', fileName: 'payload.exe', quantity: 1 },
+      ],
+    });
+    expect(exeRes.status).toBe(400);
+
+    // Reject fractional or zero quantity
+    const badQtyRes = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Ananya',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'ananya@example.com',
+      serviceType: 'laser_engraving',
+      engravingImages: [
+        { imageUrl: 'https://res.cloudinary.com/demo/image/upload/v1/logo.png', fileName: 'logo.png', quantity: 1.5 },
+      ],
+    });
+    expect(badQtyRes.status).toBe(400);
+
+    // Create valid 3-image engraving order (2 + 3 + 1 = 6 items -> ₹480), ignoring client-tampered totals
+    const createRes = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Ananya',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'ananya@example.com',
+      serviceType: 'laser_engraving',
+      quotedAmount: 1,
+      engravingImages: [
+        { imageUrl: 'https://res.cloudinary.com/demo/image/upload/v1/badge.png', fileName: 'badge.png', quantity: 2, unitPrice: 1, lineTotal: 2 },
+        { imageUrl: 'https://res.cloudinary.com/demo/image/upload/v1/logo.svg', fileName: 'logo.svg', quantity: 3, unitPrice: 5, lineTotal: 15 },
+        { imageUrl: 'https://res.cloudinary.com/demo/image/upload/v1/nameplate.jpg', fileName: 'nameplate.jpg', quantity: 1 },
+      ],
+    });
+    expect(createRes.status).toBe(201);
+    expect(createRes.body.data.status).toBe('Pending Review');
+
+    // Track endpoint exposes server-calculated engravingImages and totalEngravingQuantity (case-insensitive hex)
+    const trackRes = await request(app).get(
+      `/api/fabrication-orders/track/${createRes.body.data.trackingToken.toUpperCase()}`
+    );
+    expect(trackRes.status).toBe(200);
+    expect(trackRes.body.data.order.totalEngravingQuantity).toBe(6);
+    expect(trackRes.body.data.order.engravingImages).toHaveLength(3);
+    expect(trackRes.body.data.order.engravingImages[0].unitPrice).toBe(80);
+    expect(trackRes.body.data.order.engravingImages[0].lineTotal).toBe(160);
+    expect(trackRes.body.data.order.engravingImages[1].lineTotal).toBe(240);
+    expect(trackRes.body.data.order.engravingImages[2].lineTotal).toBe(80);
+
+    // Admin quote uses server-calculated engraving total (₹480)
+    const orderId = Array.from(mockStore.keys())[0];
+    const quoteRes = await request(app)
+      .post(`/api/fabrication-orders/admin/${orderId}/quote`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'team_member')
+      .set('x-test-subroles', 'lab_president')
+      .send({});
+    expect(quoteRes.status).toBe(200);
+    expect(quoteRes.body.data.item.quotedAmount).toBe(480);
+    expect(quoteRes.body.data.item.status).toBe('Awaiting Payment');
+  });
+});

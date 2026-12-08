@@ -44,6 +44,7 @@ const attendanceRoutes = require('./routes/attendance');
 const impactMetricsRoutes = require('./routes/impactMetrics');
 const envVaultRoutes = require('./routes/envVault');
 const achievementRoutes = require('./routes/achievements');
+const fabricationOrderRoutes = require('./routes/fabricationOrders');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -173,6 +174,7 @@ app.use('/api/attendance', attendanceRoutes);
 app.use('/api/impact-metrics', impactMetricsRoutes);
 app.use('/api/env-vault', envVaultRoutes);
 app.use('/api/achievements', achievementRoutes);
+app.use('/api/fabrication-orders', fabricationOrderRoutes);
 
 // Error handling middleware
 app.use(notFoundHandler);
