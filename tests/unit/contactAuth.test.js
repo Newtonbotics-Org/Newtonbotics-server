@@ -17,6 +17,10 @@ jest.mock('../../src/middleware/auth', () => ({
     req.user?.role === 'admin'
       ? next()
       : res.status(403).json({ success: false, message: 'Admin access required' }),
+  requireAdminPageAccess: (_pageKey) => (req, res, next) =>
+    req.user?.role === 'admin'
+      ? next()
+      : res.status(403).json({ success: false, message: 'Admin access required' }),
 }));
 
 const mockSave = jest.fn();

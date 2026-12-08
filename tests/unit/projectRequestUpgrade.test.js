@@ -15,7 +15,7 @@ jest.mock('../../src/middleware/auth', () => {
     if (!['mentor', 'researcher', 'admin'].includes(req.user?.role)) return res.status(403).json({ success: false });
     next();
   };
-  return { optionalAuth: (_req, _res, next) => next(), verifyToken, requireTeamMember: verifyToken, requireMentor, requireAdmin: requireMentor };
+  return { optionalAuth: (_req, _res, next) => next(), verifyToken, requireTeamMember: verifyToken, requireMentor, requireAdmin: requireMentor, requireAdminPageAccess: () => requireMentor, hasAdminPagePermission: (user) => ['mentor', 'researcher', 'admin'].includes(user?.role) };
 });
 
 jest.mock('../../src/models/ProjectRequest', () => ({

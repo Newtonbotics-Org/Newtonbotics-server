@@ -23,24 +23,10 @@ const logger = require('../utils/logger');
 
 const router = express.Router();
 
-const FABRICATION_ALLOWED_SUBROLES = new Set([
-  'lab_president',
-  'lab_vice_president',
-  'finance_manager',
-]);
-
-function normalizeSubrole(value) {
-  return String(value || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[\s-]+/g, '_');
-}
+const { hasAdminPagePermission } = require('../config/adminPermissions');
 
 function canManageFabricationOrders(user) {
-  if (!user) return false;
-  if (user.role === 'admin') return true;
-  if (user.role !== 'team_member' || !Array.isArray(user.subroles)) return false;
-  return user.subroles.some((subrole) => FABRICATION_ALLOWED_SUBROLES.has(normalizeSubrole(subrole)));
+  return hasAdminPagePermission(user, 'orders');
 }
 
 const requireFabricationManager = (req, res, next) => {

@@ -3,9 +3,18 @@ const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
 const NewsletterSubscription = require('../models/NewsletterSubscription');
 const NewsletterCampaign = require('../models/NewsletterCampaign');
+const News = require('../models/News');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdminPageAccess } = require('../middleware/auth');
 const { sendNewsletterCampaign, sendTestNewsletter } = require('../services/emailService');
+const {
+  parseMonthYear,
+  formatMonthKey,
+  formatMonthLabel,
+  fetchMonthlyPublishedNews,
+  findExistingMonthlyCampaign,
+  buildMonthlyNewsletterContent,
+} = require('../utils/monthlyNewsletter');
 const logger = require('../utils/logger');
 
 // POST /api/newsletter/subscribe
@@ -109,8 +118,8 @@ router.post('/unsubscribe', handleUnsubscribe);
 
 // ==================== ADMIN ROUTES ====================
 
-// Apply authentication middleware to all admin routes
-router.use('/admin', verifyToken, requireAdmin);
+// Apply authentication middleware to all admin routes (combined under News)
+router.use('/admin', verifyToken, requireAdminPageAccess('news'));
 
 // Admin validation rules
 const adminSearchValidation = [
@@ -604,6 +613,221 @@ router.post(
       success: true,
       message: 'Newsletter campaign created successfully',
       data: { campaign }
+    });
+  })
+);
+
+const monthlyNewsletterValidation = [
+  body('month').isInt({ min: 1, max: 12 }).toInt().withMessage('Month must be an integer between 1 and 12'),
+  body('year').isInt({ min: 2000, max: 2100 }).toInt().withMessage('Year must be an integer between 2000 and 2100'),
+];
+
+// POST /api/newsletter/admin/campaigns/monthly-preview - Generate preview from month's published news
+router.post(
+  '/admin/campaigns/monthly-preview',
+  monthlyNewsletterValidation,
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    const parsed = parseMonthYear(req.body.month, req.body.year);
+    if (!parsed.valid) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const { month, year } = parsed;
+    const monthKey = formatMonthKey(month, year);
+    const monthLabel = formatMonthLabel(month, year);
+
+    const [articles, existingCampaign] = await Promise.all([
+      fetchMonthlyPublishedNews(News, month, year),
+      findExistingMonthlyCampaign(NewsletterCampaign, monthKey),
+    ]);
+
+    const existingSummary = existingCampaign
+      ? {
+          _id: existingCampaign._id,
+          title: existingCampaign.title,
+          subject: existingCampaign.subject,
+          status: existingCampaign.status,
+          createdAt: existingCampaign.createdAt,
+          sentAt: existingCampaign.sentAt,
+        }
+      : null;
+
+    if (articles.length === 0) {
+      return res.json({
+        success: true,
+        message: `No published news articles found for ${monthLabel}`,
+        data: {
+          hasArticles: false,
+          month,
+          year,
+          monthKey,
+          monthLabel,
+          articles: [],
+          existingCampaign: existingSummary,
+          preview: null,
+        },
+      });
+    }
+
+    const generated = buildMonthlyNewsletterContent({ month, year, articles });
+
+    return res.json({
+      success: true,
+      message: `Generated monthly newsletter preview for ${monthLabel}`,
+      data: {
+        hasArticles: true,
+        month,
+        year,
+        monthKey: generated.monthKey,
+        monthLabel: generated.monthLabel,
+        articles: generated.articles,
+        existingCampaign: existingSummary,
+        preview: {
+          title: generated.title,
+          subject: generated.subject,
+          excerpt: generated.excerpt,
+          content: generated.content,
+          template: generated.template,
+          tags: generated.tags,
+        },
+      },
+    });
+  })
+);
+
+// POST /api/newsletter/admin/campaigns/monthly-draft - Save or regenerate a monthly newsletter draft
+router.post(
+  '/admin/campaigns/monthly-draft',
+  [
+    ...monthlyNewsletterValidation,
+    body('regenerate').optional().isBoolean().toBoolean(),
+    body('title').optional().isString().isLength({ min: 1, max: 255 }).trim(),
+    body('subject').optional().isString().isLength({ min: 1, max: 255 }).trim(),
+    body('excerpt').optional().isString().isLength({ max: 500 }).trim(),
+    body('content').optional().isString().isLength({ min: 1, max: 50000 }),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    const parsed = parseMonthYear(req.body.month, req.body.year);
+    if (!parsed.valid) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const { month, year } = parsed;
+    const monthKey = formatMonthKey(month, year);
+    const monthLabel = formatMonthLabel(month, year);
+    const regenerate = Boolean(req.body.regenerate);
+
+    const [articles, existingCampaign] = await Promise.all([
+      fetchMonthlyPublishedNews(News, month, year),
+      findExistingMonthlyCampaign(NewsletterCampaign, monthKey),
+    ]);
+
+    if (articles.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot create monthly newsletter: no published news articles found for ${monthLabel}`,
+      });
+    }
+
+    if (existingCampaign) {
+      const existingSummary = {
+        _id: existingCampaign._id,
+        title: existingCampaign.title,
+        subject: existingCampaign.subject,
+        status: existingCampaign.status,
+        createdAt: existingCampaign.createdAt,
+        sentAt: existingCampaign.sentAt,
+      };
+
+      if (!regenerate) {
+        return res.status(409).json({
+          success: false,
+          message: `A newsletter for ${monthLabel} already exists`,
+          data: { existingCampaign: existingSummary },
+        });
+      }
+
+      if (!['draft', 'scheduled'].includes(existingCampaign.status)) {
+        return res.status(409).json({
+          success: false,
+          message: `Cannot regenerate ${monthLabel} newsletter because its status is '${existingCampaign.status}'`,
+          data: { existingCampaign: existingSummary },
+        });
+      }
+    }
+
+    const generated = buildMonthlyNewsletterContent({ month, year, articles });
+    const title = req.body.title || generated.title;
+    const subject = req.body.subject || generated.subject;
+    const excerpt = req.body.excerpt !== undefined ? req.body.excerpt : generated.excerpt;
+    const content = req.body.content || generated.content;
+    const articleIds = generated.articles.map((item) => item._id).filter(Boolean);
+
+    if (existingCampaign && regenerate) {
+      const updated = await NewsletterCampaign.findByIdAndUpdate(
+        existingCampaign._id,
+        {
+          title,
+          subject,
+          excerpt,
+          content,
+          template: 'news',
+          tags: generated.tags,
+          'metadata.monthlyKey': monthKey,
+          'metadata.month': month,
+          'metadata.year': year,
+          'metadata.generatedFrom': 'monthly-news',
+          'metadata.articleIds': articleIds,
+        },
+        { new: true, runValidators: true }
+      );
+
+      return res.json({
+        success: true,
+        message: `Monthly newsletter draft regenerated for ${monthLabel}`,
+        data: { campaign: updated },
+      });
+    }
+
+    const campaign = await NewsletterCampaign.create({
+      title,
+      subject,
+      content,
+      excerpt,
+      authorId: req.user.id,
+      targetAudience: 'all',
+      template: 'news',
+      tags: generated.tags,
+      status: 'draft',
+      metadata: {
+        monthlyKey: monthKey,
+        month,
+        year,
+        generatedFrom: 'monthly-news',
+        articleIds,
+      },
+    });
+
+    const recipientCount = await campaign.getRecipientCount();
+    campaign.sendStats.totalRecipients = recipientCount;
+    await campaign.save();
+
+    logger.info(`Monthly newsletter draft created by admin ${req.user.id}`, {
+      campaignId: campaign._id,
+      monthKey,
+      articleCount: articleIds.length,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: `Monthly newsletter draft saved for ${monthLabel}`,
+      data: { campaign },
     });
   })
 );

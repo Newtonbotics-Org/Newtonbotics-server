@@ -1,7 +1,17 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
-const { verifyToken, requireMentor, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdminPageAccess, hasAdminPagePermission } = require('../middleware/auth');
+
+const requireProjectRequestApprover = (req, _res, next) => {
+  if (!req.user) {
+    return next(authorizationErrorHandler('Authentication required'));
+  }
+  if (['mentor', 'researcher'].includes(req.user.role) || hasAdminPagePermission(req.user, 'project_requests')) {
+    return next();
+  }
+  return next(authorizationErrorHandler('Access denied for project request approval'));
+};
 const ProjectRequest = require('../models/ProjectRequest');
 const Project = require('../models/Project');
 const { sendProjectRequestStatusEmail } = require('../services/emailService');
@@ -221,7 +231,7 @@ router.get('/my-requests', verifyToken, [
 // @route   GET /api/project-requests/deleted
 // @desc    Get all deleted project requests (admin only)
 // @access  Private (Admin)
-router.get('/deleted', verifyToken, requireAdmin, [
+router.get('/deleted', verifyToken, requireAdminPageAccess('project_requests'), [
   query('status').optional().isIn(['pending', 'under_review', 'approved', 'rejected', 'on_hold']),
   query('submittedBy').optional().isString(),
   query('deletedBy').optional().isString(),
@@ -723,7 +733,7 @@ router.put('/:id', verifyToken, [param('id').isMongoId().withMessage('Invalid pr
   })
 );
 
-router.post('/:id/approve', verifyToken, requireMentor, [param('id').isMongoId().withMessage('Invalid project request ID')], asyncHandler(async (req, res) => {
+router.post('/:id/approve', verifyToken, requireProjectRequestApprover, [param('id').isMongoId().withMessage('Invalid project request ID')], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) throw validationErrorHandler(errors);
   const session = await ProjectRequest.startSession();
@@ -828,7 +838,7 @@ router.post('/:id/approve', verifyToken, requireMentor, [param('id').isMongoId()
 router.post(
   '/:id/reject',
   verifyToken,
-  requireMentor,
+  requireProjectRequestApprover,
   [
     param('id').isMongoId().withMessage('Invalid project request ID'),
     body('reason').optional().isString().trim().isLength({ max: 1000 }),
@@ -941,7 +951,7 @@ router.get('/:id/audit-trail', verifyToken, [param('id').isMongoId().withMessage
 // @route   GET /api/project-requests/audit-trails/all
 // @desc    Get all audit trails (admin only)
 // @access  Private (Admin)
-router.get('/audit-trails/all', verifyToken, requireAdmin, [
+router.get('/audit-trails/all', verifyToken, requireAdminPageAccess('project_requests'), [
   query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
   query('skip').optional().isInt({ min: 0 }).toInt(),
 ], asyncHandler(async (req, res) => {

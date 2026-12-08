@@ -2,7 +2,8 @@ const express = require('express');
 const { body, query, validationResult } = require('express-validator');
 const mongoose = require('mongoose');
 const router = express.Router();
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdminPageAccess } = require('../middleware/auth');
+const { hasFullAdminAccess, hasAdminPagePermission } = require('../config/adminPermissions');
 const { asyncHandler, validationErrorHandler } = require('../middleware/errorHandler');
 const { pickFields } = require('../utils/pickFields');
 
@@ -14,6 +15,9 @@ const Workshop = require('../models/Workshop');
 const Event = require('../models/Event');
 const News = require('../models/News');
 const Equipment = require('../models/Equipment');
+const EquipmentCategory = require('../models/EquipmentCategory');
+const ComponentRequest = require('../models/ComponentRequest');
+const FabricationOrder = require('../models/FabricationOrder');
 const ContactSubmission = require('../models/ContactSubmission');
 const NewsletterSubscription = require('../models/NewsletterSubscription');
 const Notification = require('../models/Notification');
@@ -36,7 +40,7 @@ function formatPanelSettingsResponse(doc) {
 // @route   GET /api/admin/dashboard/summary
 // @desc    Get admin dashboard summary data
 // @access  Private (Admin)
-router.get('/summary', verifyToken, requireAdmin, [
+router.get('/summary', verifyToken, requireAdminPageAccess('dashboard'), [
   query('period').optional().isIn(['7d', '30d', '90d', '1y', 'all']),
   query('includeCharts').optional().isBoolean().toBoolean()
 ], asyncHandler(async (req, res) => {
@@ -68,7 +72,17 @@ router.get('/summary', verifyToken, requireAdmin, [
   }
   
   try {
-    // Get basic statistics
+    const canUsers = hasFullAdminAccess(req.user);
+    const canProjects = hasAdminPagePermission(req.user, 'projects');
+    const canProjectRequests = hasAdminPagePermission(req.user, 'project_requests');
+    const canEvents = hasAdminPagePermission(req.user, 'events');
+    const canNews = hasAdminPagePermission(req.user, 'news');
+    const canInventory = hasAdminPagePermission(req.user, 'inventory');
+    const canProjectInventory = hasAdminPagePermission(req.user, 'project_inventory');
+    const canAnyInventory = canInventory || canProjectInventory;
+    const canOrders = hasAdminPagePermission(req.user, 'orders');
+    const canContact = hasAdminPagePermission(req.user, 'contact');
+
     const [
       userStats,
       projectStats,
@@ -79,56 +93,144 @@ router.get('/summary', verifyToken, requireAdmin, [
       equipmentStats,
       contactStats,
       newsletterStats,
-      notificationStats
+      notificationStats,
+      projectsOverview,
+      inventoryOverview,
+      ordersOverview,
     ] = await Promise.all([
-      getUserStatistics(startDate, now),
-      getProjectStatistics(startDate, now),
-      getProjectRequestStatistics(startDate, now),
-      getWorkshopStatistics(startDate, now),
-      getEventStatistics(startDate, now),
-      getNewsStatistics(startDate, now),
-      getEquipmentStatistics(startDate, now),
-      getContactStatistics(startDate, now),
-      getNewsletterStatistics(startDate, now),
-      getNotificationStatistics(startDate, now, req.user.id)
+      canUsers ? getUserStatistics(startDate, now) : Promise.resolve(null),
+      canProjects ? getProjectStatistics(startDate, now) : Promise.resolve(null),
+      canProjectRequests ? getProjectRequestStatistics(startDate, now) : Promise.resolve(null),
+      canEvents ? getWorkshopStatistics(startDate, now) : Promise.resolve(null),
+      canEvents ? getEventStatistics(startDate, now) : Promise.resolve(null),
+      canNews ? getNewsStatistics(startDate, now) : Promise.resolve(null),
+      canAnyInventory ? getEquipmentStatistics(startDate, now) : Promise.resolve(null),
+      canContact ? getContactStatistics(startDate, now) : Promise.resolve(null),
+      canNews ? getNewsletterStatistics(startDate, now) : Promise.resolve(null),
+      getNotificationStatistics(startDate, now, req.user.id),
+      canProjects ? getProjectsOverview() : Promise.resolve(null),
+      canAnyInventory ? getInventoryOverview() : Promise.resolve(null),
+      canOrders ? getOrdersOverview() : Promise.resolve(null),
     ]);
-    
+
+    const overview = {
+      unreadNotifications: notificationStats.unread,
+      ...(canUsers && userStats ? { totalUsers: userStats.total, activeUsers: userStats.active } : {}),
+      ...(canProjects && projectStats ? { totalProjects: projectStats.total, activeProjects: projectStats.active } : {}),
+      ...(canProjectRequests && projectRequestStats ? { pendingRequests: projectRequestStats.pending } : {}),
+      ...(canEvents && eventStats ? { totalEvents: eventStats.total, upcomingEvents: eventStats.upcoming } : {}),
+      ...(canEvents && workshopStats ? { totalWorkshops: workshopStats.total } : {}),
+      ...(canNews && newsStats ? { totalNews: newsStats.total } : {}),
+      ...(canNews && newsletterStats ? { newsletterSubscribers: newsletterStats.total } : {}),
+      ...(canAnyInventory && equipmentStats
+        ? {
+            totalEquipment: equipmentStats.total,
+            totalCategories: inventoryOverview?.totalCategories || 0,
+            availableStock: equipmentStats.availableStock || 0,
+            pendingInventoryRequests: inventoryOverview?.pendingRequestsCount || 0,
+          }
+        : {}),
+      ...(canOrders && ordersOverview
+        ? {
+            totalOrders: ordersOverview.totalOrders,
+            pendingOrders: ordersOverview.pendingOrders,
+            pendingDoomOrders: ordersOverview.pendingDoomOrders,
+          }
+        : {}),
+      ...(canContact && contactStats ? { contactSubmissions: contactStats.total } : {}),
+    };
+
+    const pendingActions = [];
+    if (canProjectRequests && (projectRequestStats?.pending || 0) > 0) {
+      pendingActions.push({
+        id: 'pending-project-requests',
+        title: 'Project requests awaiting review',
+        count: projectRequestStats.pending,
+        href: '/project-requests',
+        category: 'Projects',
+      });
+    }
+    if (canAnyInventory && (inventoryOverview?.pendingRequestsCount || 0) > 0) {
+      pendingActions.push({
+        id: 'pending-inventory-requests',
+        title: 'Component requests awaiting approval',
+        count: inventoryOverview.pendingRequestsCount,
+        href: canProjectInventory ? '/inventory/projects' : '/inventory',
+        category: 'Inventory',
+      });
+    }
+    if (canOrders && (ordersOverview?.pendingOrders || 0) > 0) {
+      pendingActions.push({
+        id: 'pending-fabrication-orders',
+        title: '3D printing & engraving orders awaiting review',
+        count: ordersOverview.pendingOrders,
+        href: '/orders',
+        category: 'Orders',
+      });
+    }
+    if (canOrders && (ordersOverview?.pendingDoomOrders || 0) > 0) {
+      pendingActions.push({
+        id: 'pending-doom-orders',
+        title: 'Doom Special orders awaiting review',
+        count: ordersOverview.pendingDoomOrders,
+        href: '/orders?tab=doom_special',
+        category: 'Orders',
+      });
+    }
+    if (canContact && (contactStats?.pending || 0) > 0) {
+      pendingActions.push({
+        id: 'pending-contact-submissions',
+        title: 'Contact submissions unread',
+        count: contactStats.pending,
+        href: '/contact',
+        category: 'Contact',
+      });
+    }
+
     const summary = {
       period,
       dateRange: { start: startDate, end: now },
-      overview: {
-        totalUsers: userStats.total,
-        activeUsers: userStats.active,
-        totalProjects: projectStats.total,
-        activeProjects: projectStats.active,
-        totalWorkshops: workshopStats.total,
-        upcomingEvents: eventStats.upcoming,
-        totalNews: newsStats.total,
-        totalEquipment: equipmentStats.total,
-        pendingRequests: projectRequestStats.pending,
-        contactSubmissions: contactStats.total,
-        newsletterSubscribers: newsletterStats.total,
-        unreadNotifications: notificationStats.unread
+      permissions: {
+        users: canUsers,
+        projects: canProjects,
+        projectRequests: canProjectRequests,
+        events: canEvents,
+        news: canNews,
+        inventory: canInventory,
+        projectInventory: canProjectInventory,
+        orders: canOrders,
+        contact: canContact,
       },
+      overview,
+      pendingActions,
+      ...(projectsOverview ? { projectsOverview } : {}),
+      ...(inventoryOverview
+        ? {
+            inventoryOverview: {
+              ...inventoryOverview,
+              availableStock: equipmentStats?.availableStock || 0,
+            },
+          }
+        : {}),
+      ...(ordersOverview ? { ordersOverview } : {}),
       recentActivity: {
-        newUsers: userStats.recent,
-        newProjects: projectStats.recent,
-        newRequests: projectRequestStats.recent,
-        newWorkshops: workshopStats.recent,
-        newEvents: eventStats.recent,
-        newNews: newsStats.recent,
-        newContacts: contactStats.recent
+        ...(canUsers && userStats ? { newUsers: userStats.recent } : {}),
+        ...(canProjects && projectStats ? { newProjects: projectStats.recent } : {}),
+        ...(canProjectRequests && projectRequestStats ? { newRequests: projectRequestStats.recent } : {}),
+        ...(canEvents && workshopStats ? { newWorkshops: workshopStats.recent } : {}),
+        ...(canEvents && eventStats ? { newEvents: eventStats.recent } : {}),
+        ...(canNews && newsStats ? { newNews: newsStats.recent } : {}),
+        ...(canContact && contactStats ? { newContacts: contactStats.recent } : {}),
       },
       statusBreakdown: {
-        projects: projectStats.statusBreakdown,
-        requests: projectRequestStats.statusBreakdown,
-        workshops: workshopStats.statusBreakdown,
-        events: eventStats.statusBreakdown,
-        equipment: equipmentStats.statusBreakdown
-      }
+        ...(canProjects && projectStats ? { projects: projectStats.statusBreakdown } : {}),
+        ...(canProjectRequests && projectRequestStats ? { requests: projectRequestStats.statusBreakdown } : {}),
+        ...(canEvents && workshopStats ? { workshops: workshopStats.statusBreakdown } : {}),
+        ...(canEvents && eventStats ? { events: eventStats.statusBreakdown } : {}),
+        ...(canAnyInventory && equipmentStats ? { equipment: equipmentStats.statusBreakdown } : {}),
+      },
     };
-    
-    // Add chart data if requested
+
     if (includeCharts) {
       const [
         userGrowth,
@@ -137,24 +239,24 @@ router.get('/summary', verifyToken, requireAdmin, [
         equipmentUtilization,
         notificationTrends,
       ] = await Promise.all([
-        getUserGrowthChart(startDate, now),
-        getProjectActivityChart(startDate, now),
-        getRequestTrendsChart(startDate, now),
-        getEquipmentUtilizationChart(),
+        canUsers ? getUserGrowthChart(startDate, now) : Promise.resolve(undefined),
+        canProjects ? getProjectActivityChart(startDate, now) : Promise.resolve(undefined),
+        canProjectRequests ? getRequestTrendsChart(startDate, now) : Promise.resolve(undefined),
+        canAnyInventory ? getEquipmentUtilizationChart() : Promise.resolve(undefined),
         getNotificationTrendsChart(startDate, now),
       ]);
       summary.charts = {
-        userGrowth,
-        projectActivity,
-        requestTrends,
-        equipmentUtilization,
+        ...(userGrowth ? { userGrowth } : {}),
+        ...(projectActivity ? { projectActivity } : {}),
+        ...(requestTrends ? { requestTrends } : {}),
+        ...(equipmentUtilization ? { equipmentUtilization } : {}),
         notificationTrends,
       };
     }
-    
+
     res.json({
       success: true,
-      data: summary
+      data: summary,
     });
     
   } catch (error) {
@@ -169,7 +271,7 @@ router.get('/summary', verifyToken, requireAdmin, [
 // @route   GET /api/admin/dashboard/notifications
 // @desc    Get admin notifications
 // @access  Private (Admin)
-router.get('/notifications', verifyToken, requireAdmin, [
+router.get('/notifications', verifyToken, requireAdminPageAccess('dashboard'), [
   query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
   query('skip').optional().isInt({ min: 0 }).toInt(),
   query('type').optional().isString(),
@@ -204,7 +306,7 @@ router.get('/notifications', verifyToken, requireAdmin, [
 // @route   PUT /api/admin/dashboard/notifications/:id/read
 // @desc    Mark notification as read
 // @access  Private (Admin)
-router.put('/notifications/:id/read', verifyToken, requireAdmin, asyncHandler(async (req, res) => {
+router.put('/notifications/:id/read', verifyToken, requireAdminPageAccess('dashboard'), asyncHandler(async (req, res) => {
   const notification = await Notification.findById(req.params.id);
   
   if (!notification) {
@@ -233,7 +335,7 @@ router.put('/notifications/:id/read', verifyToken, requireAdmin, asyncHandler(as
 // @route   PUT /api/admin/dashboard/notifications/read-all
 // @desc    Mark all notifications as read
 // @access  Private (Admin)
-router.put('/notifications/read-all', verifyToken, requireAdmin, asyncHandler(async (req, res) => {
+router.put('/notifications/read-all', verifyToken, requireAdminPageAccess('dashboard'), asyncHandler(async (req, res) => {
   // Ensure userId is converted to ObjectId if it's a string
   const userId = typeof req.user.id === 'string' ? new mongoose.Types.ObjectId(req.user.id) : req.user.id;
   const result = await Notification.updateMany(
@@ -251,7 +353,7 @@ router.put('/notifications/read-all', verifyToken, requireAdmin, asyncHandler(as
 // @route   GET /api/admin/dashboard/settings
 // @desc    Get admin notification settings
 // @access  Private (Admin)
-router.get('/settings', verifyToken, requireAdmin, asyncHandler(async (req, res) => {
+router.get('/settings', verifyToken, requireAdminPageAccess('settings'), asyncHandler(async (req, res) => {
   // Ensure userId is converted to ObjectId if it's a string
   const userId = typeof req.user.id === 'string' ? new mongoose.Types.ObjectId(req.user.id) : req.user.id;
   const settings = await NotificationSettings.getOrCreateSettings(userId);
@@ -265,7 +367,7 @@ router.get('/settings', verifyToken, requireAdmin, asyncHandler(async (req, res)
 // @route   PUT /api/admin/dashboard/settings
 // @desc    Update admin notification settings
 // @access  Private (Admin)
-router.put('/settings', verifyToken, requireAdmin, asyncHandler(async (req, res) => {
+router.put('/settings', verifyToken, requireAdminPageAccess('settings'), asyncHandler(async (req, res) => {
   // Ensure userId is converted to ObjectId if it's a string
   const userId = typeof req.user.id === 'string' ? new mongoose.Types.ObjectId(req.user.id) : req.user.id;
   const settings = await NotificationSettings.getOrCreateSettings(userId);
@@ -282,7 +384,7 @@ router.put('/settings', verifyToken, requireAdmin, asyncHandler(async (req, res)
 // @route   GET /api/admin/dashboard/panel-settings
 // @desc    Get global admin panel settings (security, integrations, system)
 // @access  Private (Admin)
-router.get('/panel-settings', verifyToken, requireAdmin, asyncHandler(async (req, res) => {
+router.get('/panel-settings', verifyToken, requireAdminPageAccess('settings'), asyncHandler(async (req, res) => {
   const doc = await AdminSettings.getOrCreateGlobalSettings();
   res.json({
     success: true,
@@ -296,7 +398,7 @@ router.get('/panel-settings', verifyToken, requireAdmin, asyncHandler(async (req
 router.put(
   '/panel-settings',
   verifyToken,
-  requireAdmin,
+  requireAdminPageAccess('settings'),
   [
     body('security').optional().isObject(),
     body('security.twoFactorEnabled').optional().isBoolean(),
@@ -423,20 +525,25 @@ async function getEquipmentStatistics(_startDate, _endDate) {
   const [total, statusBreakdown] = await Promise.all([
     Equipment.countDocuments(),
     Equipment.aggregate([
-      { $group: { _id: '$status', count: { $sum: 1 } } }
-    ])
+      { $group: { _id: '$status', count: { $sum: 1 }, availableStock: { $sum: '$currentQuantity' } } },
+    ]),
   ]);
-  
-  return { total, statusBreakdown };
+
+  const availableStock = Array.isArray(statusBreakdown)
+    ? statusBreakdown.reduce((sum, row) => sum + (Number(row?.availableStock) || 0), 0)
+    : 0;
+
+  return { total, statusBreakdown, availableStock };
 }
 
 async function getContactStatistics(startDate, endDate) {
-  const [total, recent] = await Promise.all([
+  const [total, recent, pending] = await Promise.all([
     ContactSubmission.countDocuments(),
-    ContactSubmission.countDocuments({ createdAt: { $gte: startDate, $lte: endDate } })
+    ContactSubmission.countDocuments({ createdAt: { $gte: startDate, $lte: endDate } }),
+    ContactSubmission.countDocuments({ status: { $in: ['new', 'unread', 'pending'] } }),
   ]);
-  
-  return { total, recent };
+
+  return { total, recent, pending };
 }
 
 async function getNewsletterStatistics(startDate, endDate) {
@@ -455,6 +562,112 @@ async function getNotificationStatistics(startDate, endDate, userId) {
   ]);
   
   return { total, unread };
+}
+
+async function getProjectsOverview() {
+  if (typeof Project.find !== 'function') {
+    return { items: [] };
+  }
+  const cursor = Project.find({});
+  if (!cursor || typeof cursor.sort !== 'function') {
+    return { items: [] };
+  }
+  const items = await cursor
+    .sort({ updatedAt: -1 })
+    .limit(6)
+    .populate('teamLeaderId', 'firstName lastName')
+    .select('title status teamLeaderId teamMembers updatedAt createdAt')
+    .lean();
+
+  return {
+    items: (items || []).map((p) => {
+      const leader =
+        p.teamLeaderId && typeof p.teamLeaderId === 'object'
+          ? `${p.teamLeaderId.firstName || ''} ${p.teamLeaderId.lastName || ''}`.trim()
+          : '';
+      return {
+        _id: p._id,
+        title: p.title,
+        status: p.status,
+        teamLeaderName: leader || null,
+        memberCount: Array.isArray(p.teamMembers) ? p.teamMembers.length : 0,
+        updatedAt: p.updatedAt || p.createdAt,
+      };
+    }),
+  };
+}
+
+async function getInventoryOverview() {
+  const equipmentFindCursor =
+    typeof Equipment.find === 'function'
+      ? Equipment.find({
+          minQuantity: { $gt: 0 },
+          $expr: { $lte: ['$currentQuantity', '$minQuantity'] },
+        })
+      : null;
+  const reqFindCursor = typeof ComponentRequest.find === 'function' ? ComponentRequest.find({}) : null;
+
+  const [totalCategories, lowStockDocs, pendingRequestsCount, recentRequests] = await Promise.all([
+    typeof EquipmentCategory.countDocuments === 'function' ? EquipmentCategory.countDocuments() : Promise.resolve(0),
+    equipmentFindCursor && typeof equipmentFindCursor.sort === 'function'
+      ? equipmentFindCursor
+          .sort({ currentQuantity: 1 })
+          .limit(5)
+          .select('name currentQuantity minQuantity status')
+          .lean()
+      : Promise.resolve([]),
+    typeof ComponentRequest.countDocuments === 'function'
+      ? ComponentRequest.countDocuments({ status: 'pending' })
+      : Promise.resolve(0),
+    reqFindCursor && typeof reqFindCursor.sort === 'function'
+      ? reqFindCursor
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .select('componentName quantity status createdAt')
+          .lean()
+      : Promise.resolve([]),
+  ]);
+
+  return {
+    totalCategories: totalCategories || 0,
+    pendingRequestsCount: pendingRequestsCount || 0,
+    lowStockItems: lowStockDocs || [],
+    recentRequests: recentRequests || [],
+  };
+}
+
+async function getOrdersOverview() {
+  if (typeof FabricationOrder.countDocuments !== 'function') {
+    return { totalOrders: 0, pendingOrders: 0, pendingDoomOrders: 0, recentOrders: [] };
+  }
+  const activeFilter = { isDeleted: { $ne: true } };
+  const ordersCursor = typeof FabricationOrder.find === 'function' ? FabricationOrder.find(activeFilter) : null;
+  const [totalOrders, pendingOrders, pendingDoomOrders, recentOrders] = await Promise.all([
+    FabricationOrder.countDocuments(activeFilter),
+    FabricationOrder.countDocuments({
+      ...activeFilter,
+      status: { $in: ['Pending Review', 'Awaiting Payment'] },
+    }),
+    FabricationOrder.countDocuments({
+      ...activeFilter,
+      serviceType: 'doom_special',
+      status: { $in: ['Pending Review', 'Awaiting Payment'] },
+    }),
+    ordersCursor && typeof ordersCursor.sort === 'function'
+      ? ordersCursor
+          .sort({ createdAt: -1 })
+          .limit(6)
+          .select('orderReference customerName serviceType quotedAmount quantity status createdAt')
+          .lean()
+      : Promise.resolve([]),
+  ]);
+
+  return {
+    totalOrders: totalOrders || 0,
+    pendingOrders: pendingOrders || 0,
+    pendingDoomOrders: pendingDoomOrders || 0,
+    recentOrders: recentOrders || [],
+  };
 }
 
 // Chart data functions

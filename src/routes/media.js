@@ -1,7 +1,7 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
-const { optionalAuth, verifyToken, requireTeamMember, requireMentor, requireProjectLeaderOrOwner, isLabMember } = require('../middleware/auth');
+const { optionalAuth, verifyToken, requireAdminPageAccess, requireProjectLeaderOrOwner, isLabMember } = require('../middleware/auth');
 const Media = require('../models/Media');
 const MediaCategory = require('../models/MediaCategory');
 const MediaCollection = require('../models/MediaCollection');
@@ -198,27 +198,27 @@ router.delete('/:id', verifyToken, requireProjectLeaderOrOwner, [param('id').isS
 }));
 
 // Media categories CRUD operations
-router.post('/categories', verifyToken, requireTeamMember, [body('name').isString().isLength({ min: 2, max: 100 })], asyncHandler(async (req, res) => {
+router.post('/categories', verifyToken, requireAdminPageAccess('media'), [body('name').isString().isLength({ min: 2, max: 100 })], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) throw validationErrorHandler(errors);
   const created = await MediaCategory.create({ name: req.body.name, description: req.body.description, parentCategoryId: req.body.parentCategoryId });
   res.status(201).json({ success: true, message: 'Category created', data: { item: created } });
 }));
 
-router.put('/categories/:id', verifyToken, requireTeamMember, [param('id').isString()], asyncHandler(async (req, res) => {
+router.put('/categories/:id', verifyToken, requireAdminPageAccess('media'), [param('id').isString()], asyncHandler(async (req, res) => {
   const updated = await MediaCategory.findByIdAndUpdate(req.params.id, req.body, { new: true });
   if (!updated) throw notFoundErrorHandler('MediaCategory');
   res.json({ success: true, message: 'Category updated', data: { item: updated } });
 }));
 
-router.delete('/categories/:id', verifyToken, requireMentor, [param('id').isString()], asyncHandler(async (req, res) => {
+router.delete('/categories/:id', verifyToken, requireAdminPageAccess('media'), [param('id').isString()], asyncHandler(async (req, res) => {
   const deleted = await MediaCategory.findByIdAndDelete(req.params.id);
   if (!deleted) throw notFoundErrorHandler('MediaCategory');
   res.json({ success: true, message: 'Category deleted' });
 }));
 
 // Media collections CRUD operations
-router.post('/collections', verifyToken, requireTeamMember, [body('name').isString().isLength({ min: 2, max: 255 })], asyncHandler(async (req, res) => {
+router.post('/collections', verifyToken, requireAdminPageAccess('media'), [body('name').isString().isLength({ min: 2, max: 255 })], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) throw validationErrorHandler(errors);
   const created = await MediaCollection.create({ name: req.body.name, description: req.body.description, coverMediaId: req.body.coverMediaId, isPublic: req.body.isPublic, createdBy: req.user.id, mediaItems: req.body.mediaItems || [] });

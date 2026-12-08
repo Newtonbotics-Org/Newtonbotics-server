@@ -73,12 +73,12 @@ describe('Achievements API', () => {
     expect((await request(app).get('/achievements/admin')).status).toBe(401);
     expect((await request(app).post('/achievements').send({ competitionName: 'Event', award: 'Gold', date: '2025-01-01' })).status).toBe(401);
     expect((await request(app).post('/achievements').set('Authorization', 'Bearer x').send({ competitionName: 'Event', award: 'Gold', date: '2025-01-01' })).status).toBe(403);
-    for (const deniedSubrole of ['event_manager', 'finance_manager', 'inventory_management', 'project_manager', 'marketing_head']) {
+    for (const deniedSubrole of ['finance_manager', 'inventory_manager', 'inventory_management', 'marketing_head']) {
       expect((await request(app).get('/achievements/admin').set('Authorization', 'Bearer x').set('x-test-role', 'team_member').set('x-test-subroles', deniedSubrole)).status).toBe(403);
     }
     expect((await request(app).put('/achievements/507f1f77bcf86cd799439011').set('Authorization', 'Bearer x').send({ isPublished: true })).status).toBe(403);
 
-    for (const subroles of ['lab_president', 'lab_vice_president', 'social_media_manager', 'Lab Vice-President']) {
+    for (const subroles of ['lab_president', 'lab_vice_president', 'event_manager', 'project_manager', 'social_media_manager', 'Lab Vice-President']) {
       const res = await request(app)
         .get('/achievements/admin')
         .set('Authorization', 'Bearer x')

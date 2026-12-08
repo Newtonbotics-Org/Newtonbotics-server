@@ -32,7 +32,14 @@ describe('component management authorization', () => {
     const route = findRoute(router, method, path);
 
     expect(route).toBeDefined();
-    expect(routeHandlers(route)).toContain(auth.requireAdmin);
+    expect(
+      routeHandlers(route).some(
+        (handler) =>
+          handler === auth.requireAdmin ||
+          handler.pageKey === 'inventory' ||
+          handler.pageKey === 'project_inventory'
+      )
+    ).toBe(true);
   });
 
   it('routes inventory component requests through the leader-authorized request API', () => {

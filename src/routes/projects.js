@@ -5,7 +5,7 @@ const router = express.Router();
 const {
   optionalAuth,
   verifyToken,
-  requireMentor,
+  hasAdminPagePermission,
   requireProjectTeamMember,
   requireProjectLeaderAccess,
 } = require('../middleware/auth');
@@ -168,11 +168,21 @@ router.get(
   })
 );
 
-// POST /api/projects - create (mentors, researchers, or admins)
+const requireProjectCreatorAccess = (req, _res, next) => {
+  if (!req.user) {
+    return next(authorizationErrorHandler('Authentication required'));
+  }
+  if (['mentor', 'researcher'].includes(req.user.role) || hasAdminPagePermission(req.user, 'projects')) {
+    return next();
+  }
+  return next(authorizationErrorHandler('Access denied for project creation'));
+};
+
+// POST /api/projects - create (mentors, researchers, admins, or project_manager)
 router.post(
   '/',
   verifyToken,
-  requireMentor,
+  requireProjectCreatorAccess,
   [
     body('title').isString().isLength({ min: 5, max: 255 }),
     body('description').isString().isLength({ min: 20, max: 5000 }),

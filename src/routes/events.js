@@ -1,7 +1,7 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
-const { optionalAuth, verifyToken, requireMentor, requireAdmin } = require('../middleware/auth');
+const { optionalAuth, verifyToken, requireAdminPageAccess } = require('../middleware/auth');
 const Event = require('../models/Event');
 const News = require('../models/News');
 const {
@@ -295,7 +295,7 @@ router.get(
 router.post(
   '/',
   verifyToken,
-  requireMentor,
+  requireAdminPageAccess('events'),
   [
     body('title').isString().isLength({ min: 3, max: 255 }).withMessage('Title must be between 3 and 255 characters'),
     body('description').isString().isLength({ min: 10, max: 5000 }).withMessage('Description must be between 10 and 5000 characters'),
@@ -449,7 +449,7 @@ router.post(
   })
 );
 
-router.put('/:id', verifyToken, requireMentor, [
+router.put('/:id', verifyToken, requireAdminPageAccess('events'), [
   param('id').isString(),
   body('startDate')
     .optional({ checkFalsy: true })
@@ -769,7 +769,7 @@ router.get(
   })
 );
 
-router.delete('/:id', verifyToken, requireAdmin, [param('id').isString()], asyncHandler(async (req, res) => {
+router.delete('/:id', verifyToken, requireAdminPageAccess('events'), [param('id').isString()], asyncHandler(async (req, res) => {
   const deleted = await Event.findByIdAndDelete(req.params.id);
   if (!deleted) throw notFoundErrorHandler('Event');
   res.json({ success: true, message: 'Event deleted' });

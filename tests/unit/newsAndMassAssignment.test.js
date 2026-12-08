@@ -281,7 +281,7 @@ describe('SEC-07 (news visibility) & SEC-08 (mass assignment prevention)', () =>
       await request(app)
         .put(`/api/news/${itemId}`)
         .set('Authorization', 'Bearer token')
-        .set('x-test-role', 'mentor')
+        .set('x-test-role', 'admin')
         .send({ title: 'Club Update v2', viewCount: 5000, application: { isEnabled: true } });
       expect(News.findByIdAndUpdate).toHaveBeenCalledWith(
         itemId,
@@ -361,7 +361,7 @@ describe('SEC-07 (news visibility) & SEC-08 (mass assignment prevention)', () =>
       await request(app)
         .post('/api/events')
         .set('Authorization', 'Bearer token')
-        .set('x-test-role', 'mentor')
+        .set('x-test-role', 'admin')
         .send({
           title: 'Hackathon',
           description: 'Annual robotics club hackathon event.',
@@ -377,7 +377,7 @@ describe('SEC-07 (news visibility) & SEC-08 (mass assignment prevention)', () =>
       await request(app)
         .put(`/api/events/${itemId}`)
         .set('Authorization', 'Bearer token')
-        .set('x-test-role', 'mentor')
+        .set('x-test-role', 'admin')
         .send({
           title: 'Hackathon v2',
           registrations: [{ userId: attackerId }],

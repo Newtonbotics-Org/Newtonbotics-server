@@ -27,6 +27,8 @@ jest.mock('../../src/middleware/auth', () => {
     requireTeamMember: verifyToken,
     requireMentor,
     requireAdmin: requireMentor,
+    requireAdminPageAccess: () => requireMentor,
+    hasAdminPagePermission: (user) => ['mentor', 'researcher', 'admin'].includes(user?.role),
   };
 });
 

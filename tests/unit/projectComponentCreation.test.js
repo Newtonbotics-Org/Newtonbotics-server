@@ -9,9 +9,11 @@ jest.mock('../../src/middleware/auth', () => {
     req.user = { id: '507f1f77bcf86cd799439012' };
     next();
   };
+  const requireAdminMock = jest.fn(passThrough);
   return {
     verifyToken: passThrough,
-    requireAdmin: jest.fn(passThrough),
+    requireAdmin: requireAdminMock,
+    requireAdminPageAccess: () => (req, res, next) => requireAdminMock(req, res, next),
     requireStudent: passThrough,
     requireProjectTeamMember: passThrough,
     optionalAuth: passThrough,
