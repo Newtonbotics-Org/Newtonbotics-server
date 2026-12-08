@@ -458,14 +458,14 @@ describe('Fabrication Orders API & Workflow', () => {
     expect(quoteRes.body.data.item.status).toBe('Awaiting Payment');
   });
 
-  test('supports Doom Special orders with name, phone & email, fixed ₹849×qty pricing (1–5), tracking, and feature flag', async () => {
+  test('supports Doom Special orders with name, phone & email, fixed ₹499×qty pricing (1–5), tracking, and feature flag', async () => {
     const app = createApp();
 
     // Fixed unit price and quantity calculations (1, 2, 3, 5)
-    expect(calculateDoomSpecialPrice(1).total).toBe(849);
-    expect(calculateDoomSpecialPrice(2).total).toBe(1698);
-    expect(calculateDoomSpecialPrice(3).total).toBe(2547);
-    expect(calculateDoomSpecialPrice(5).total).toBe(4245);
+    expect(calculateDoomSpecialPrice(1).total).toBe(499);
+    expect(calculateDoomSpecialPrice(2).total).toBe(998);
+    expect(calculateDoomSpecialPrice(3).total).toBe(1497);
+    expect(calculateDoomSpecialPrice(5).total).toBe(2495);
 
     // Reject 0, negative, decimal, and >5 (e.g. 6) quantities
     for (const badQty of [0, -1, 1.5, 6]) {
@@ -527,7 +527,7 @@ describe('Fabrication Orders API & Workflow', () => {
     expect(trackRes.body.data.order.customerPhone).toBeUndefined();
     expect(trackRes.body.data.order.customerEmail).toBeUndefined();
 
-    // Admin quote without weight/time inputs enforces ₹849 * 5 = ₹4245
+    // Admin quote without weight/time inputs enforces ₹499 * 5 = ₹2495
     const orderId = Array.from(mockStore.keys())[0];
     const quoteRes = await request(app)
       .post(`/api/fabrication-orders/admin/${orderId}/quote`)
@@ -535,7 +535,7 @@ describe('Fabrication Orders API & Workflow', () => {
       .set('x-test-role', 'admin')
       .send({});
     expect(quoteRes.status).toBe(200);
-    expect(quoteRes.body.data.item.quotedAmount).toBe(4245);
+    expect(quoteRes.body.data.item.quotedAmount).toBe(2495);
     expect(quoteRes.body.data.item.customerEmail).toBe('doom@example.com');
     expect(quoteRes.body.data.item.status).toBe('Awaiting Payment');
 
@@ -637,7 +637,7 @@ describe('Fabrication Orders API & Workflow', () => {
       .set('x-test-subroles', 'finance_manager')
       .send({});
     expect(quoteRes.status).toBe(200);
-    expect(quoteRes.body.data.item.quotedAmount).toBe(1698);
+    expect(quoteRes.body.data.item.quotedAmount).toBe(998);
 
     // Unauthenticated and unauthorized roles cannot delete
     const unauthRes = await request(app).delete(`/api/fabrication-orders/admin/${createdOrder._id}`);
@@ -669,7 +669,7 @@ describe('Fabrication Orders API & Workflow', () => {
 
     const stored = mockStore.get(createdOrder._id);
     expect(stored.isDeleted).toBe(true);
-    expect(stored.quotedAmount).toBe(1698);
+    expect(stored.quotedAmount).toBe(998);
     expect(stored.deleteReason).toBe('Duplicate test order');
     expect(stored.auditHistory.some((entry) => entry.action === 'order_deleted')).toBe(true);
 
