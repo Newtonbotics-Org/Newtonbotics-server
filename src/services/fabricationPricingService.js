@@ -11,6 +11,14 @@ const LASER_ENGRAVING_RATES = Object.freeze({
   fixedCharge: 80,
 });
 
+const DOOM_SPECIAL_RATES = Object.freeze({
+  unitPrice: 849,
+  maxQuantity: 5,
+  productName: 'Doctor Doom Doomsday Mask',
+  modelUrl: 'https://makerworld.com/en/models/3267759-doctor-doom-doomsday-mask#profileId-3705017',
+  estimatedPrepTime: '3–4 days',
+});
+
 function resolvePrintMinutes({ printTimeHours, printTimeMinutes, printHours, totalPrintMinutes }) {
   if (printTimeHours !== undefined || printTimeMinutes !== undefined) {
     const hours = Number(printTimeHours);
@@ -178,6 +186,24 @@ function calculateLaserEngravingPrice(engravingImages = []) {
   };
 }
 
+function calculateDoomSpecialPrice(quantity = 1) {
+  const qty = Number(quantity ?? 1);
+  if (!Number.isInteger(qty) || qty < 1 || qty > DOOM_SPECIAL_RATES.maxQuantity) {
+    throw new Error(`Quantity for Doom Special must be a whole number between 1 and ${DOOM_SPECIAL_RATES.maxQuantity}`);
+  }
+  const total = qty * DOOM_SPECIAL_RATES.unitPrice;
+  return {
+    quantity: qty,
+    unitPrice: DOOM_SPECIAL_RATES.unitPrice,
+    baseCharge: 0,
+    weightCharge: 0,
+    timeCharge: 0,
+    colourCharge: 0,
+    fixedCharge: total,
+    total,
+  };
+}
+
 function calculateOrderQuotation({
   serviceType,
   weightGrams,
@@ -187,7 +213,19 @@ function calculateOrderQuotation({
   totalPrintMinutes,
   colourCount = 1,
   engravingImages = [],
+  quantity = 1,
 }) {
+  if (serviceType === 'doom_special') {
+    const doom = calculateDoomSpecialPrice(quantity);
+    return {
+      baseCharge: doom.baseCharge,
+      weightCharge: doom.weightCharge,
+      timeCharge: doom.timeCharge,
+      colourCharge: doom.colourCharge,
+      fixedCharge: doom.fixedCharge,
+      total: doom.total,
+    };
+  }
   if (serviceType === 'laser_engraving') {
     const engraving = calculateLaserEngravingPrice(engravingImages);
     return {
@@ -219,14 +257,17 @@ function getRateCard() {
       'First 60 minutes of print time are free; every additional minute is ₹0.25 without rounding up to the hour; final rupee total is rounded to the nearest rupee.',
     printing: { ...PRINTING_RATES },
     laserEngraving: { ...LASER_ENGRAVING_RATES },
+    doomSpecial: { ...DOOM_SPECIAL_RATES },
   };
 }
 
 module.exports = {
   PRINTING_RATES,
   LASER_ENGRAVING_RATES,
+  DOOM_SPECIAL_RATES,
   calculate3DPrintingPrice,
   calculateLaserEngravingPrice,
+  calculateDoomSpecialPrice,
   calculateOrderQuotation,
   getRateCard,
 };

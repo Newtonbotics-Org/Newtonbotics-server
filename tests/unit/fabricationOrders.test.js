@@ -3,6 +3,7 @@ const request = require('supertest');
 const { errorHandler } = require('../../src/middleware/errorHandler');
 const {
   calculate3DPrintingPrice,
+  calculateDoomSpecialPrice,
   calculateLaserEngravingPrice,
 } = require('../../src/services/fabricationPricingService');
 
@@ -446,5 +447,111 @@ describe('Fabrication Orders API & Workflow', () => {
     expect(quoteRes.status).toBe(200);
     expect(quoteRes.body.data.item.quotedAmount).toBe(480);
     expect(quoteRes.body.data.item.status).toBe('Awaiting Payment');
+  });
+
+  test('supports Doom Special orders with name, phone & email, fixed ₹849×qty pricing (1–5), tracking, and feature flag', async () => {
+    const app = createApp();
+
+    // Fixed unit price and quantity calculations (1, 2, 3, 5)
+    expect(calculateDoomSpecialPrice(1).total).toBe(849);
+    expect(calculateDoomSpecialPrice(2).total).toBe(1698);
+    expect(calculateDoomSpecialPrice(3).total).toBe(2547);
+    expect(calculateDoomSpecialPrice(5).total).toBe(4245);
+
+    // Reject 0, negative, decimal, and >5 (e.g. 6) quantities
+    for (const badQty of [0, -1, 1.5, 6]) {
+      expect(() => calculateDoomSpecialPrice(badQty)).toThrow();
+      const badRes = await request(app).post('/api/fabrication-orders').send({
+        customerName: 'Victor Von Doom',
+        customerPhone: '+91 9876543210',
+        customerEmail: 'doom@example.com',
+        serviceType: 'doom_special',
+        quantity: badQty,
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // Reject missing name, phone, or email
+    const noName = await request(app).post('/api/fabrication-orders').send({
+      customerPhone: '+91 9876543210',
+      customerEmail: 'doom@example.com',
+      serviceType: 'doom_special',
+    });
+    expect(noName.status).toBe(400);
+
+    const noPhone = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Victor Von Doom',
+      customerEmail: 'doom@example.com',
+      serviceType: 'doom_special',
+    });
+    expect(noPhone.status).toBe(400);
+
+    const noEmail = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Victor Von Doom',
+      customerPhone: '+91 9876543210',
+      serviceType: 'doom_special',
+    });
+    expect(noEmail.status).toBe(400);
+
+    // Submit with name, phone, email, and quantity=5 + attempt price/model manipulation
+    const createRes = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Victor Von Doom',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'doom@example.com',
+      serviceType: 'doom_special',
+      quantity: 5,
+      quotedAmount: 1,
+      fixedCharge: 5,
+      modelName: 'Tampered Mask',
+    });
+    expect(createRes.status).toBe(201);
+    expect(createRes.body.data.status).toBe('Pending Review');
+    expect(createRes.body.data.modelName).toBe('Doctor Doom Doomsday Mask');
+    expect(createRes.body.data.emailSent).toBe(true);
+
+    // Tracking works and masks PII (phone & email hidden)
+    const trackRes = await request(app).get(`/api/fabrication-orders/track/${createRes.body.data.trackingToken}`);
+    expect(trackRes.status).toBe(200);
+    expect(trackRes.body.data.order.serviceType).toBe('doom_special');
+    expect(trackRes.body.data.order.quantity).toBe(5);
+    expect(trackRes.body.data.order.estimatedPrepTime).toBe('3–4 days');
+    expect(trackRes.body.data.order.customerPhone).toBeUndefined();
+    expect(trackRes.body.data.order.customerEmail).toBeUndefined();
+
+    // Admin quote without weight/time inputs enforces ₹849 * 5 = ₹4245
+    const orderId = Array.from(mockStore.keys())[0];
+    const quoteRes = await request(app)
+      .post(`/api/fabrication-orders/admin/${orderId}/quote`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'admin')
+      .send({});
+    expect(quoteRes.status).toBe(200);
+    expect(quoteRes.body.data.item.quotedAmount).toBe(4245);
+    expect(quoteRes.body.data.item.customerEmail).toBe('doom@example.com');
+    expect(quoteRes.body.data.item.status).toBe('Awaiting Payment');
+
+    // Historical paid/completed order retains its historical quotedAmount (₹700)
+    const existingOrder = mockStore.get(orderId);
+    mockStore.set(orderId, { ...existingOrder, quotedAmount: 700, paymentStatus: 'paid', status: 'Completed' });
+    const histAfterUpdate = await request(app).get(`/api/fabrication-orders/track/${createRes.body.data.trackingToken}`);
+    expect(histAfterUpdate.status).toBe(200);
+    expect(histAfterUpdate.body.data.order.quotedAmount).toBe(700);
+
+    // Disabling feature flag blocks new public submissions while preserving historical orders
+    process.env.DOOM_SPECIAL_ENABLED = 'false';
+    try {
+      const closedRes = await request(app).post('/api/fabrication-orders').send({
+        customerName: 'Late Customer',
+        customerPhone: '+91 9876543210',
+        customerEmail: 'late@example.com',
+        serviceType: 'doom_special',
+      });
+      expect(closedRes.status).toBe(403);
+
+      const histTrack = await request(app).get(`/api/fabrication-orders/track/${createRes.body.data.trackingToken}`);
+      expect(histTrack.status).toBe(200);
+    } finally {
+      delete process.env.DOOM_SPECIAL_ENABLED;
+    }
   });
 });

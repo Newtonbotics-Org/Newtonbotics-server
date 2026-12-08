@@ -6,7 +6,13 @@ const { verifyToken } = require('../middleware/auth');
 const FabricationOrder = require('../models/FabricationOrder');
 const AdminSettings = require('../models/AdminSettings');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
-const { calculateLaserEngravingPrice, calculateOrderQuotation, getRateCard } = require('../services/fabricationPricingService');
+const {
+  DOOM_SPECIAL_RATES,
+  calculateDoomSpecialPrice,
+  calculateLaserEngravingPrice,
+  calculateOrderQuotation,
+  getRateCard,
+} = require('../services/fabricationPricingService');
 const {
   sendFabricationOrderReceivedEmail,
   sendFabricationQuotationEmail,
@@ -138,6 +144,8 @@ function toPublicTrackingView(order) {
     serviceType: order.serviceType,
     modelName: order.modelName,
     modelHeightCm: order.modelHeightCm ?? null,
+    quantity: order.quantity ?? 1,
+    estimatedPrepTime: order.estimatedPrepTime || '',
     engravingDimensions: order.engravingDimensions || '',
     engravingImages: Array.isArray(order.engravingImages) ? order.engravingImages : [],
     totalEngravingQuantity: order.totalEngravingQuantity ?? 0,
@@ -163,8 +171,15 @@ const createOrderValidators = [
     .trim()
     .matches(/^[+]?[0-9\s\-()]{7,20}$/)
     .withMessage('Valid mobile number is required'),
-  body('customerEmail').isEmail().normalizeEmail().isLength({ max: 254 }).withMessage('Valid email address is required'),
-  body('serviceType').isIn(['3d_printing', 'laser_engraving']).withMessage('Valid service type is required'),
+  body('customerEmail')
+    .isEmail()
+    .normalizeEmail()
+    .isLength({ max: 254 })
+    .withMessage('Valid email address is required'),
+  body('serviceType')
+    .isIn(['3d_printing', 'laser_engraving', 'doom_special'])
+    .withMessage('Valid service type is required'),
+  body('quantity').optional({ nullable: true }).isInt({ min: 1, max: 5 }).toInt(),
   body('modelName').optional({ nullable: true, checkFalsy: true }).isString().trim().isLength({ min: 2, max: 200 }),
   body('modelUrl')
     .optional({ nullable: true, checkFalsy: true })
@@ -208,11 +223,29 @@ router.post(
       modelHeightCm,
       engravingDimensions,
       engravingImages,
+      quantity,
       colourCount,
       selectedColours,
       additionalInstructions,
       modelNotes,
     } = req.body;
+
+    if (!customerEmail || !String(customerEmail).trim()) {
+      return res.status(400).json({ success: false, message: 'Valid email address is required' });
+    }
+
+    if (serviceType === 'doom_special' && process.env.DOOM_SPECIAL_ENABLED === 'false') {
+      return res.status(403).json({ success: false, message: 'Doom Special orders are currently closed' });
+    }
+
+    let doomPricing = null;
+    if (serviceType === 'doom_special') {
+      try {
+        doomPricing = calculateDoomSpecialPrice(quantity ?? 1);
+      } catch (err) {
+        return res.status(400).json({ success: false, message: err.message });
+      }
+    }
 
     if (serviceType === '3d_printing') {
       if (!modelName || !String(modelName).trim()) {
@@ -264,15 +297,19 @@ router.post(
         : 1;
 
     const resolvedModelName =
-      (typeof modelName === 'string' && modelName.trim()) ||
-      (computedEngraving.items.length
-        ? computedEngraving.items.length === 1
-          ? computedEngraving.items[0].fileName
-          : `${computedEngraving.items[0].fileName} (+${computedEngraving.items.length - 1} more)`
-        : 'Laser Engraving Order');
+      serviceType === 'doom_special'
+        ? DOOM_SPECIAL_RATES.productName
+        : (typeof modelName === 'string' && modelName.trim()) ||
+          (computedEngraving.items.length
+            ? computedEngraving.items.length === 1
+              ? computedEngraving.items[0].fileName
+              : `${computedEngraving.items[0].fileName} (+${computedEngraving.items.length - 1} more)`
+            : 'Laser Engraving Order');
     const resolvedModelUrl =
-      (typeof modelUrl === 'string' && modelUrl.trim()) ||
-      (computedEngraving.items[0]?.imageUrl || '');
+      serviceType === 'doom_special'
+        ? DOOM_SPECIAL_RATES.modelUrl
+        : (typeof modelUrl === 'string' && modelUrl.trim()) ||
+          (computedEngraving.items[0]?.imageUrl || '');
 
     const trackingToken = crypto.randomBytes(32).toString('hex');
     const trackingTokenHash = hashTrackingToken(trackingToken);
@@ -285,18 +322,20 @@ router.post(
       trackingTokenEncrypted,
       customerName,
       customerPhone,
-      customerEmail,
+      customerEmail: customerEmail || '',
       serviceType,
       modelName: resolvedModelName,
       modelUrl: resolvedModelUrl,
-      modelHeightCm: modelHeightCm || undefined,
+      modelHeightCm: serviceType === '3d_printing' ? modelHeightCm || undefined : undefined,
+      quantity: serviceType === 'doom_special' ? doomPricing.quantity : 1,
+      estimatedPrepTime: serviceType === 'doom_special' ? DOOM_SPECIAL_RATES.estimatedPrepTime : '',
       engravingDimensions: serviceType === 'laser_engraving' ? engravingDimensions || '' : '',
       engravingImages: serviceType === 'laser_engraving' ? computedEngraving.items : [],
       totalEngravingQuantity: serviceType === 'laser_engraving' ? computedEngraving.totalQuantity : 0,
       colourCount: effectiveColourCount,
       selectedColours: serviceType === '3d_printing' ? normalizedColours : [],
-      additionalInstructions: additionalInstructions || '',
-      modelNotes: modelNotes || '',
+      additionalInstructions: serviceType === 'doom_special' ? '' : additionalInstructions || '',
+      modelNotes: serviceType === 'doom_special' ? '' : modelNotes || '',
       status: 'Pending Review',
       paymentStatus: 'unpaid',
       auditHistory: [
@@ -462,6 +501,7 @@ router.post(
         printHours: req.body.estimatedPrintHours,
         colourCount: existing.colourCount || 1,
         engravingImages: existing.engravingImages || [],
+        quantity: existing.quantity || 1,
       });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });

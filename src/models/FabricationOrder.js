@@ -10,7 +10,7 @@ const ORDER_STATUSES = [
   'Cancelled',
 ];
 
-const SERVICE_TYPES = ['3d_printing', 'laser_engraving'];
+const SERVICE_TYPES = ['3d_printing', 'laser_engraving', 'doom_special'];
 
 const auditEntrySchema = new mongoose.Schema(
   {
@@ -60,12 +60,14 @@ const fabricationOrderSchema = new mongoose.Schema(
 
     customerName: { type: String, required: true, trim: true, maxlength: 120 },
     customerPhone: { type: String, required: true, trim: true, maxlength: 20 },
-    customerEmail: { type: String, required: true, lowercase: true, trim: true, maxlength: 254 },
+    customerEmail: { type: String, lowercase: true, trim: true, maxlength: 254, default: '' },
 
     serviceType: { type: String, required: true, enum: SERVICE_TYPES, index: true },
     modelName: { type: String, trim: true, maxlength: 200, default: '' },
     modelUrl: { type: String, trim: true, maxlength: 1000, default: '' },
     modelHeightCm: { type: Number, min: 0.1, max: 500 },
+    quantity: { type: Number, min: 1, max: 100, default: 1 },
+    estimatedPrepTime: { type: String, trim: true, maxlength: 100, default: '' },
     engravingDimensions: { type: String, trim: true, maxlength: 120 },
     engravingImages: { type: [engravingItemSchema], default: [] },
     totalEngravingQuantity: { type: Number, min: 0, default: 0 },
