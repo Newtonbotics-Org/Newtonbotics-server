@@ -14,6 +14,10 @@ const {
   getRateCard,
 } = require('../services/fabricationPricingService');
 const {
+  validateAndNormalizeIndianMobile,
+  validateAndNormalizeEmail,
+} = require('../utils/contactValidation');
+const {
   sendFabricationOrderReceivedEmail,
   sendFabricationQuotationEmail,
   sendFabricationPaymentConfirmedEmail,
@@ -169,13 +173,21 @@ const createOrderValidators = [
   body('customerPhone')
     .isString()
     .trim()
-    .matches(/^[+]?[0-9\s\-()]{7,20}$/)
-    .withMessage('Valid mobile number is required'),
+    .custom((value) => {
+      const check = validateAndNormalizeIndianMobile(value);
+      if (!check.valid) throw new Error(check.error);
+      return true;
+    })
+    .customSanitizer((value) => validateAndNormalizeIndianMobile(value).value),
   body('customerEmail')
-    .isEmail()
-    .normalizeEmail()
-    .isLength({ max: 254 })
-    .withMessage('Valid email address is required'),
+    .isString()
+    .trim()
+    .custom((value) => {
+      const check = validateAndNormalizeEmail(value);
+      if (!check.valid) throw new Error(check.error);
+      return true;
+    })
+    .customSanitizer((value) => validateAndNormalizeEmail(value).value),
   body('serviceType')
     .isIn(['3d_printing', 'laser_engraving', 'doom_special'])
     .withMessage('Valid service type is required'),
@@ -230,9 +242,16 @@ router.post(
       modelNotes,
     } = req.body;
 
-    if (!customerEmail || !String(customerEmail).trim()) {
-      return res.status(400).json({ success: false, message: 'Valid email address is required' });
+    const phoneCheck = validateAndNormalizeIndianMobile(customerPhone);
+    if (!phoneCheck.valid) {
+      return res.status(400).json({ success: false, message: phoneCheck.error });
     }
+    const emailCheck = validateAndNormalizeEmail(customerEmail);
+    if (!emailCheck.valid) {
+      return res.status(400).json({ success: false, message: emailCheck.error });
+    }
+    const normalizedPhone = phoneCheck.value;
+    const normalizedEmail = emailCheck.value;
 
     if (serviceType === 'doom_special' && process.env.DOOM_SPECIAL_ENABLED === 'false') {
       return res.status(403).json({ success: false, message: 'Doom Special orders are currently closed' });
@@ -320,9 +339,9 @@ router.post(
       orderReference,
       trackingTokenHash,
       trackingTokenEncrypted,
-      customerName,
-      customerPhone,
-      customerEmail: customerEmail || '',
+      customerName: customerName.trim(),
+      customerPhone: normalizedPhone,
+      customerEmail: normalizedEmail,
       serviceType,
       modelName: resolvedModelName,
       modelUrl: resolvedModelUrl,
@@ -385,8 +404,8 @@ router.get(
     validated(req);
     const normalizedToken = String(req.params.token || '').trim().toLowerCase();
     const trackingTokenHash = hashTrackingToken(normalizedToken);
-    const order = await FabricationOrder.findOne({ trackingTokenHash });
-    if (!order) {
+    const order = await FabricationOrder.findOne({ trackingTokenHash, isDeleted: { $ne: true } });
+    if (!order || order.isDeleted) {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
     res.json({ success: true, data: { order: toPublicTrackingView(order) } });
@@ -434,7 +453,7 @@ router.get(
   '/admin',
   ...fabricationManagersOnly,
   asyncHandler(async (req, res) => {
-    const filter = {};
+    const filter = { isDeleted: { $ne: true } };
     if (req.query.status && FabricationOrder.ORDER_STATUSES.includes(req.query.status)) {
       filter.status = req.query.status;
     }
@@ -461,7 +480,7 @@ router.get(
   asyncHandler(async (req, res) => {
     validated(req);
     const item = await FabricationOrder.findById(req.params.id);
-    if (!item) throw notFoundErrorHandler('Fabrication order');
+    if (!item || item.isDeleted) throw notFoundErrorHandler('Fabrication order');
     res.json({ success: true, data: { item } });
   })
 );
@@ -482,7 +501,7 @@ router.post(
   asyncHandler(async (req, res) => {
     validated(req);
     const existing = await FabricationOrder.findById(req.params.id).select('+trackingTokenEncrypted');
-    if (!existing) throw notFoundErrorHandler('Fabrication order');
+    if (!existing || existing.isDeleted) throw notFoundErrorHandler('Fabrication order');
     if (existing.status !== 'Pending Review') {
       return res.status(409).json({
         success: false,
@@ -589,7 +608,7 @@ router.post(
   asyncHandler(async (req, res) => {
     validated(req);
     const existing = await FabricationOrder.findById(req.params.id).select('+trackingTokenEncrypted');
-    if (!existing) throw notFoundErrorHandler('Fabrication order');
+    if (!existing || existing.isDeleted) throw notFoundErrorHandler('Fabrication order');
     if (existing.paymentStatus === 'paid' || existing.status === 'Payment Received') {
       return res.status(409).json({
         success: false,
@@ -670,7 +689,7 @@ router.post(
     validated(req);
     const { status: targetStatus, reason = '' } = req.body;
     const existing = await FabricationOrder.findById(req.params.id).select('+trackingTokenEncrypted');
-    if (!existing) throw notFoundErrorHandler('Fabrication order');
+    if (!existing || existing.isDeleted) throw notFoundErrorHandler('Fabrication order');
 
     if (targetStatus === 'Processing' && existing.paymentStatus !== 'paid') {
       return res.status(409).json({
@@ -755,6 +774,69 @@ router.post(
     }
 
     res.json({ success: true, data: { item: updated, emailSent } });
+  })
+);
+
+// Admin: Soft delete a fabrication order (preserves audit trail and related financial records)
+router.delete(
+  '/admin/:id',
+  ...fabricationManagersOnly,
+  [
+    param('id').isMongoId(),
+    body('reason').optional({ nullable: true }).isString().trim().isLength({ max: 500 }),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const existing = await FabricationOrder.findById(req.params.id);
+    if (!existing || existing.isDeleted) {
+      throw notFoundErrorHandler('Fabrication order');
+    }
+
+    const now = new Date();
+    const userId = req.user._id || req.user.id;
+    const managerName = actorName(req.user);
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+
+    const updated = await FabricationOrder.findOneAndUpdate(
+      { _id: req.params.id, isDeleted: { $ne: true } },
+      {
+        $set: {
+          isDeleted: true,
+          deletedAt: now,
+          deletedBy: userId,
+          deletedByName: managerName,
+          deleteReason: reason,
+        },
+        $push: {
+          auditHistory: {
+            action: 'order_deleted',
+            fromStatus: existing.status,
+            toStatus: existing.status,
+            note: reason ? `Order deleted: ${reason}` : 'Order deleted by admin',
+            changedBy: userId,
+            changedByName: managerName,
+            changedAt: now,
+          },
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!updated) {
+      throw notFoundErrorHandler('Fabrication order');
+    }
+
+    logger.info(`Fabrication order ${updated.orderReference} soft-deleted by ${managerName}`);
+
+    res.json({
+      success: true,
+      message: `Order ${updated.orderReference} deleted successfully`,
+      data: {
+        id: updated._id,
+        orderReference: updated.orderReference,
+        deletedAt: updated.deletedAt,
+      },
+    });
   })
 );
 

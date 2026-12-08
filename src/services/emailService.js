@@ -1,4 +1,69 @@
+const fs = require('fs');
+const path = require('path');
 const logger = require('../utils/logger');
+
+const PAYMENT_QR_ASSET_PATH = path.join(__dirname, '../assets/phonepe-payment-qr.jpg');
+const PAYMENT_QR_CID = 'phonepe-payment-qr.jpg';
+let cachedPaymentQrBase64 = null;
+
+function getPaymentQrAttachment() {
+  if (cachedPaymentQrBase64 === null) {
+    try {
+      cachedPaymentQrBase64 = fs.readFileSync(PAYMENT_QR_ASSET_PATH).toString('base64');
+    } catch (err) {
+      logger.warn('Could not read bundled payment QR asset:', err?.message);
+      cachedPaymentQrBase64 = '';
+    }
+  }
+  return cachedPaymentQrBase64
+    ? [{ name: PAYMENT_QR_CID, content: cachedPaymentQrBase64 }]
+    : [];
+}
+
+function normalizeExternalQrImageUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return '';
+
+  const driveFileMatch = /^https?:\/\/drive\.google\.com\/file\/d\/([^/]+)\//i.exec(trimmed);
+  if (driveFileMatch) {
+    return `https://drive.google.com/uc?export=view&id=${encodeURIComponent(driveFileMatch[1])}`;
+  }
+  const driveOpenMatch = /^https?:\/\/drive\.google\.com\/open\?id=([^&]+)/i.exec(trimmed);
+  if (driveOpenMatch) {
+    return `https://drive.google.com/uc?export=view&id=${encodeURIComponent(driveOpenMatch[1])}`;
+  }
+  return trimmed;
+}
+
+function resolvePaymentQrForEmail(paymentQrUrl) {
+  const externalHref =
+    paymentQrUrl && typeof paymentQrUrl === 'string' && /^https?:\/\//i.test(paymentQrUrl.trim())
+      ? paymentQrUrl.trim()
+      : '';
+  const externalImgSrc = normalizeExternalQrImageUrl(externalHref);
+
+  if (externalImgSrc) {
+    return {
+      imgSrc: externalImgSrc,
+      href: externalHref,
+      attachments: [],
+      isInlineCid: false,
+    };
+  }
+
+  const attachments = getPaymentQrAttachment();
+  if (attachments.length > 0) {
+    return {
+      imgSrc: `cid:${PAYMENT_QR_CID}`,
+      href: '',
+      attachments,
+      isInlineCid: true,
+    };
+  }
+
+  return { imgSrc: '', href: '', attachments: [], isInlineCid: false };
+}
 
 const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
 const fromEmail = process.env.EMAIL_FROM || process.env.BREVO_SENDER_EMAIL || 'robotics.club@rishihood.edu.in';
@@ -21,7 +86,7 @@ function isBrevoConfigured() {
   return Boolean(process.env.BREVO_API_KEY?.trim());
 }
 
-async function sendEmail({ to, subject, html, text }) {
+async function sendEmail({ to, subject, html, text, attachments = [] }) {
   if (!isBrevoConfigured()) {
     logger.warn('BREVO_API_KEY not configured. Logging email instead.');
     logger.info(`EMAIL to=${to} subject=${subject}\n${text || html}`);
@@ -43,6 +108,12 @@ async function sendEmail({ to, subject, html, text }) {
     htmlContent: html,
     textContent: text || stripHtml(html || ''),
   };
+
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    payload.attachment = attachments
+      .filter((item) => item && item.name && item.content)
+      .map((item) => ({ name: item.name, content: item.content }));
+  }
 
   try {
     const response = await fetch(BREVO_API_URL, {
@@ -503,16 +574,36 @@ async function sendFabricationQuotationEmail({ order, trackingToken, paymentQrUr
   }
   const trackingUrl = buildTrackingLink(trackingToken);
   const serviceLabel = formatServiceLabel(order.serviceType);
+  const isDoom = order.serviceType === 'doom_special';
   const subject = `Quotation Ready: ${order.orderReference} (₹${order.quotedAmount})`;
-  const safeQr = paymentQrUrl && /^https?:\/\//i.test(paymentQrUrl) ? escapeHtml(paymentQrUrl) : '';
-  const qrBlock = safeQr
-    ? `<p><strong>Payment QR Code:</strong><br/><img src="${safeQr}" alt="NewtonBotics Payment QR Code" style="max-width:240px;border:1px solid #e5e7eb;border-radius:8px;padding:8px;"/></p>`
+  const qr = resolvePaymentQrForEmail(paymentQrUrl);
+  const qrImgHtml = qr.imgSrc
+    ? `<img src="${escapeHtml(qr.imgSrc)}" alt="NewtonBotics PhonePe Payment QR Code" style="display:block;width:100%;max-width:240px;height:auto;margin:0 auto;border:1px solid #e5e7eb;border-radius:8px;padding:6px;background:#ffffff;" />`
+    : '';
+  const qrInteractiveHtml = qrImgHtml
+    ? qr.href
+      ? `<a href="${escapeHtml(qr.href)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;text-decoration:none;">${qrImgHtml}</a>`
+      : qrImgHtml
+    : '';
+  const qrBlock = qrInteractiveHtml
+    ? `<div style="margin:18px 0;padding:16px;border:1px solid #e5e7eb;border-radius:10px;background:#f9fafb;text-align:center;">
+         <p style="margin:0 0 10px 0;font-size:14px;font-weight:700;color:#111827;">Scan &amp; Pay via PhonePe / UPI</p>
+         ${qrInteractiveHtml}
+         <p style="margin:10px 0 0 0;font-size:12px;color:#4b5563;">Include Order Reference <strong>${escapeHtml(order.orderReference)}</strong> in payment remarks.</p>
+       </div>`
+    : '';
+  const doomMetaHtml = isDoom
+    ? `<p><strong>Quantity:</strong> ${escapeHtml(order.quantity || 1)}<br/><strong>Estimated Preparation Time:</strong> ${escapeHtml(order.estimatedPrepTime || '3–4 days')}</p>`
+    : '';
+  const headerAccent = isDoom
+    ? 'border-left:4px solid #10b981;padding-left:12px;'
     : '';
   const html = `
-    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827;">
-      <h2>Your ${escapeHtml(serviceLabel)} order is approved</h2>
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827; max-width: 600px; margin: 0 auto;">
+      <h2 style="${headerAccent}">Your ${escapeHtml(serviceLabel)} order is approved</h2>
       <p>Hi ${escapeHtml(order.customerName)},</p>
       <p>Your order <strong>${escapeHtml(order.orderReference)}</strong> for <strong>${escapeHtml(order.modelName)}</strong> has been reviewed and approved.</p>
+      ${doomMetaHtml}
       <p><strong>Quoted Amount:</strong> ₹${escapeHtml(order.quotedAmount)}</p>
       <p><strong>Payment Instructions:</strong><br/>${escapeHtml(paymentInstructions || 'Complete payment and share your payment reference with the lab team.')}</p>
       ${qrBlock}
@@ -520,8 +611,19 @@ async function sendFabricationQuotationEmail({ order, trackingToken, paymentQrUr
       <p><a href="${escapeHtml(trackingUrl)}">Track your order status</a></p>
     </div>
   `;
-  const text = `Quotation Ready for ${order.orderReference}\nService: ${serviceLabel}\nModel: ${order.modelName}\nQuoted Amount: ₹${order.quotedAmount}\nPayment Instructions: ${paymentInstructions || ''}\n${safeQr ? `Payment QR: ${paymentQrUrl}\n` : ''}Track your order: ${trackingUrl}`;
-  return sendEmail({ to: order.customerEmail, subject, html, text });
+  const qrTextLine = qr.href
+    ? `Payment QR: ${qr.href}\n`
+    : qr.isInlineCid
+      ? 'Payment QR: See attached PhonePe QR code image in this email.\n'
+      : '';
+  const text = `Quotation Ready for ${order.orderReference}\nService: ${serviceLabel}\nModel: ${order.modelName}\nQuoted Amount: ₹${order.quotedAmount}\nPayment Instructions: ${paymentInstructions || ''}\n${qrTextLine}Track your order: ${trackingUrl}`;
+  return sendEmail({
+    to: order.customerEmail,
+    subject,
+    html,
+    text,
+    attachments: qr.attachments,
+  });
 }
 
 async function sendFabricationPaymentConfirmedEmail({ order, trackingToken }) {
@@ -576,3 +678,5 @@ module.exports.sendFabricationOrderReceivedEmail = sendFabricationOrderReceivedE
 module.exports.sendFabricationQuotationEmail = sendFabricationQuotationEmail;
 module.exports.sendFabricationPaymentConfirmedEmail = sendFabricationPaymentConfirmedEmail;
 module.exports.sendFabricationStatusEmail = sendFabricationStatusEmail;
+module.exports.resolvePaymentQrForEmail = resolvePaymentQrForEmail;
+module.exports.normalizeExternalQrImageUrl = normalizeExternalQrImageUrl;
