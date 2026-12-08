@@ -2,7 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
-const { optionalAuth, verifyToken, requireTeamMember, requireAdmin } = require('../middleware/auth');
+const { optionalAuth, verifyToken, requireTeamMember, requireAdminPageAccess } = require('../middleware/auth');
 const { sendInventoryCheckoutEmail } = require('../services/emailService');
 const Equipment = require('../models/Equipment');
 const EquipmentCategory = require('../models/EquipmentCategory');
@@ -94,7 +94,7 @@ router.get('/', (_req, res) => {
   });
 });
 
-router.get('/upload-permission', verifyToken, requireAdmin, (req, res) => {
+router.get('/upload-permission', verifyToken, requireAdminPageAccess('inventory'), (req, res) => {
   res.set('Cache-Control', 'no-store').json({ success: true, data: { canUpload: true } });
 });
 
@@ -145,7 +145,7 @@ router.get(
 router.post(
   '/equipment',
   verifyToken,
-  requireAdmin,
+  requireAdminPageAccess('inventory'),
   [
     body('name').isString().trim().isLength({ min: 2, max: 255 }),
     body('categoryId').isMongoId(),
@@ -165,7 +165,7 @@ router.post(
 router.put(
   '/equipment/:id',
   verifyToken,
-  requireAdmin,
+  requireAdminPageAccess('inventory'),
   [param('id').isMongoId(), ...equipmentOptionalValidators],
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
@@ -190,7 +190,7 @@ router.put(
 router.delete(
   '/equipment/:id',
   verifyToken,
-  requireAdmin,
+  requireAdminPageAccess('inventory'),
   [param('id').isMongoId()],
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
@@ -1001,7 +1001,7 @@ router.get('/categories', optionalAuth, asyncHandler(async (req, res) => {
   res.json({ success: true, data: { items } });
 }));
 
-router.post('/categories', verifyToken, requireAdmin, [
+router.post('/categories', verifyToken, requireAdminPageAccess('inventory'), [
   body('name').isString().trim().isLength({ min: 2, max: 100 }),
   body('description').optional({ nullable: true }).isString().trim().isLength({ max: 1000 }),
   body('parentCategoryId').optional({ nullable: true, checkFalsy: true }).isMongoId(),
@@ -1017,7 +1017,7 @@ router.post('/categories', verifyToken, requireAdmin, [
   res.status(201).json({ success: true, message: 'Category created', data: { item: created } });
 }));
 
-router.put('/categories/:id', verifyToken, requireAdmin, [
+router.put('/categories/:id', verifyToken, requireAdminPageAccess('inventory'), [
   param('id').isMongoId(),
   body('name').optional().isString().trim().isLength({ min: 2, max: 100 }),
   body('description').optional({ nullable: true }).isString().trim().isLength({ max: 1000 }),
@@ -1036,7 +1036,7 @@ router.put('/categories/:id', verifyToken, requireAdmin, [
   res.json({ success: true, message: 'Category updated', data: { item: updated } });
 }));
 
-router.delete('/categories/:id', verifyToken, requireAdmin, [param('id').isMongoId()], asyncHandler(async (req, res) => {
+router.delete('/categories/:id', verifyToken, requireAdminPageAccess('inventory'), [param('id').isMongoId()], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) throw validationErrorHandler(errors);
   const deleted = await EquipmentCategory.findByIdAndDelete(req.params.id);

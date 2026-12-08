@@ -3,6 +3,7 @@ const { getRedisClient } = require('../config/redis');
 const User = require('../models/User');
 const Subrole = require('../models/Subrole');
 const logger = require('../utils/logger');
+const { hasFullAdminAccess, hasAdminPagePermission } = require('../config/adminPermissions');
 const { 
   authenticationErrorHandler, 
   authorizationErrorHandler,
@@ -184,26 +185,33 @@ const requirePermission = (...permissions) => {
   };
 };
 
-// Admin only access - checks both role and system:admin permission
+// Admin only access - checks role==='admin', system:admin permission, or full-access subroles (lab_president, lab_vice_president)
 const requireAdmin = (req, res, next) => {
   if (!req.user) {
     return next(authenticationErrorHandler());
   }
 
-  // Check if user has admin role
-  const hasAdminRole = req.user.role === 'admin';
-  
-  // Check if user has system:admin permission
-  const userPermissions = req.user.permissions || [];
-  const hasAdminPermission = userPermissions.includes('system:admin');
-
-  if (!hasAdminRole && !hasAdminPermission) {
+  if (!hasFullAdminAccess(req.user)) {
     return next(authorizationErrorHandler(
       'Access denied. Admin role or system:admin permission required.'
     ));
   }
 
   next();
+};
+
+const requireAdminPageAccess = (pageKey) => {
+  const middleware = (req, _res, next) => {
+    if (!req.user) {
+      return next(authenticationErrorHandler());
+    }
+    if (!hasAdminPagePermission(req.user, pageKey)) {
+      return next(authorizationErrorHandler(`Access denied for admin section: ${pageKey}`));
+    }
+    next();
+  };
+  middleware.pageKey = pageKey;
+  return middleware;
 };
 
 // Mentor or higher access
@@ -471,6 +479,8 @@ module.exports = {
   requireRole,
   requirePermission,
   requireAdmin,
+  requireAdminPageAccess,
+  hasAdminPagePermission,
   requireMentor,
   requireTeamMember,
   requireStudent,

@@ -19,6 +19,7 @@ jest.mock('../../src/middleware/auth', () => ({
   requireTeamMember: (_req, _res, next) => next(),
   requireMentor: (_req, _res, next) => next(),
   requireAdmin: (_req, _res, next) => next(),
+  requireAdminPageAccess: () => (_req, _res, next) => next(),
   requireProjectTeamMember: (_req, _res, next) => next(),
   requireProjectLeaderAccess: (_req, _res, next) => next(),
 }));

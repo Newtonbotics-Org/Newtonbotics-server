@@ -1,6 +1,6 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
-const { verifyToken, requireStudent, requireProjectTeamMember, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireStudent, requireProjectTeamMember, requireAdminPageAccess } = require('../middleware/auth');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
 const Project = require('../models/Project');
 const ProjectComponent = require('../models/ProjectComponent');
@@ -62,7 +62,7 @@ router.get(
 router.post(
   '/projects/:projectId/components',
   verifyToken,
-  requireAdmin,
+  requireAdminPageAccess('project_inventory'),
   projectIdParam,
   body('name').isString().trim().isLength({ min: 2, max: 255 }),
   body('category').isString().trim().isLength({ min: 1, max: 100 }),
@@ -93,7 +93,7 @@ router.post(
 router.put(
   '/projects/:projectId/components/:componentId',
   verifyToken,
-  requireAdmin,
+  requireAdminPageAccess('project_inventory'),
   projectIdParam,
   param('componentId').isMongoId(),
   body('name').optional().isString().trim().isLength({ min: 2, max: 255 }),
@@ -144,7 +144,7 @@ router.put(
 router.delete(
   '/projects/:projectId/components/:componentId',
   verifyToken,
-  requireAdmin,
+  requireAdminPageAccess('project_inventory'),
   projectIdParam,
   param('componentId').isMongoId(),
   validateRequest,

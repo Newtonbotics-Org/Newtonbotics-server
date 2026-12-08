@@ -10,24 +10,10 @@ const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('
 
 const router = express.Router();
 
-const ACHIEVEMENT_ALLOWED_SUBROLES = new Set([
-  'lab_president',
-  'lab_vice_president',
-  'social_media_manager',
-]);
-
-function normalizeSubrole(value) {
-  return String(value || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[\s-]+/g, '_');
-}
+const { hasAdminPagePermission } = require('../config/adminPermissions');
 
 function canManageAchievements(user) {
-  if (!user) return false;
-  if (user.role === 'admin') return true;
-  if (user.role !== 'team_member' || !Array.isArray(user.subroles)) return false;
-  return user.subroles.some((subrole) => ACHIEVEMENT_ALLOWED_SUBROLES.has(normalizeSubrole(subrole)));
+  return hasAdminPagePermission(user, 'achievements');
 }
 
 const requireAchievementManager = (req, res, next) => {
@@ -37,7 +23,7 @@ const requireAchievementManager = (req, res, next) => {
   if (!canManageAchievements(req.user)) {
     return res.status(403).json({
       success: false,
-      message: 'Access denied. Requires Admin, President, Vice-President, or Social Media Manager role.',
+      message: 'Access denied. Requires Admin, Lab President, Lab Vice President, Event Manager, Project Manager, or Social Media Manager role.',
     });
   }
   next();

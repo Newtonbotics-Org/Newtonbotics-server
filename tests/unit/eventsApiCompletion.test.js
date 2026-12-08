@@ -309,13 +309,13 @@ describe('INC-01: Events API completion, authorization, and visibility', () => {
       expect(regRes.body.data.items).toHaveLength(2);
     });
 
-    it('keeps POST /api/events and DELETE /api/events/:id restricted from event_manager and student', async () => {
+    it('keeps POST /api/events and DELETE /api/events/:id restricted from unauthorized roles (finance_manager, student)', async () => {
       const app = createApp();
       const createRes = await request(app)
         .post('/api/events')
         .set('Authorization', 'Bearer token')
         .set('x-test-role', 'team_member')
-        .set('x-test-subroles', 'event_manager')
+        .set('x-test-subroles', 'finance_manager')
         .send({ title: 'Test', description: 'Long enough description', type: 'seminar', startDate: '2026-12-20', endDate: '2026-12-21' });
       expect(createRes.status).toBe(403);
 

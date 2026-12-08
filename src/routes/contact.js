@@ -2,7 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const router = express.Router();
 const ContactSubmission = require('../models/ContactSubmission');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdminPageAccess } = require('../middleware/auth');
 const { sendContactAcknowledgement, sendContactNotificationToAdmin } = require('../services/emailService');
 const logger = require('../utils/logger');
 
@@ -148,7 +148,7 @@ router.post('/submit', async (req, res) => {
 });
 
 // All contact management and statistics routes require an authenticated admin
-router.use(verifyToken, requireAdmin);
+router.use(verifyToken, requireAdminPageAccess('contact'));
 
 // GET /api/contact/submissions - List contact submissions (admin only)
 router.get('/submissions', async (req, res) => {

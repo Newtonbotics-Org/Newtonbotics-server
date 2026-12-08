@@ -19,6 +19,7 @@ jest.mock('../../src/middleware/auth', () => {
     requireTeamMember: setUser,
     requireMentor: setUser,
     requireAdmin: setUser,
+    requireAdminPageAccess: () => setUser,
   };
 });
 

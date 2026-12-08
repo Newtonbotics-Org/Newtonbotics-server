@@ -1,7 +1,7 @@
 const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
-const { optionalAuth, verifyToken, requireMentor, requireAdmin } = require('../middleware/auth');
+const { optionalAuth, verifyToken, requireAdminPageAccess } = require('../middleware/auth');
 const News = require('../models/News');
 const NewsCategory = require('../models/NewsCategory');
 const NewsApplication = require('../models/NewsApplication');
@@ -106,7 +106,7 @@ router.get(
 router.post(
   '/admin',
   verifyToken,
-  requireAdmin,
+  requireAdminPageAccess('news'),
   [
     body('title').isString().isLength({ min: 5, max: 255 }),
     body('content').isString().isLength({ min: 20, max: 10000 }),
@@ -179,11 +179,11 @@ router.post(
   })
 );
 
-// Mentor route for creating news articles (existing)
+// Admin/Social Media route for creating news articles
 router.post(
   '/',
   verifyToken,
-  requireMentor,
+  requireAdminPageAccess('news'),
   [
     body('title').isString().isLength({ min: 5, max: 255 }),
     body('content').isString().isLength({ min: 20, max: 10000 }),
@@ -213,20 +213,20 @@ router.get('/categories', optionalAuth, asyncHandler(async (req, res) => {
   res.json({ success: true, data: { categories: items } });
 }));
 
-router.post('/categories', verifyToken, requireMentor, [body('name').isString().isLength({ min: 2, max: 100 })], asyncHandler(async (req, res) => {
+router.post('/categories', verifyToken, requireAdminPageAccess('news'), [body('name').isString().isLength({ min: 2, max: 100 })], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) throw validationErrorHandler(errors);
   const created = await NewsCategory.create({ name: req.body.name, description: req.body.description, color: req.body.color });
   res.status(201).json({ success: true, message: 'Category created', data: { category: created } });
 }));
 
-router.put('/categories/:id', verifyToken, requireMentor, [param('id').isString()], asyncHandler(async (req, res) => {
+router.put('/categories/:id', verifyToken, requireAdminPageAccess('news'), [param('id').isString()], asyncHandler(async (req, res) => {
   const updated = await NewsCategory.findByIdAndUpdate(req.params.id, req.body, { new: true });
   if (!updated) throw notFoundErrorHandler('NewsCategory');
   res.json({ success: true, message: 'Category updated', data: { category: updated } });
 }));
 
-router.delete('/categories/:id', verifyToken, requireAdmin, [param('id').isString()], asyncHandler(async (req, res) => {
+router.delete('/categories/:id', verifyToken, requireAdminPageAccess('news'), [param('id').isString()], asyncHandler(async (req, res) => {
   const deleted = await NewsCategory.findByIdAndDelete(req.params.id);
   if (!deleted) throw notFoundErrorHandler('NewsCategory');
   res.json({ success: true, message: 'Category deleted' });
@@ -341,7 +341,7 @@ router.post(
 router.put(
   '/admin/:id',
   verifyToken,
-  requireAdmin,
+  requireAdminPageAccess('news'),
   [
     param('id').isString(),
     body('title').optional().isString().isLength({ min: 5, max: 255 }),
@@ -439,11 +439,11 @@ router.put(
   })
 );
 
-// Mentor route for updating news articles (existing)
+// Admin/Social Media route for updating news articles
 router.put(
   '/:id',
   verifyToken,
-  requireMentor,
+  requireAdminPageAccess('news'),
   [
     param('id').isString(),
     body('title').optional().isString().isLength({ min: 5, max: 255 }),
@@ -471,17 +471,17 @@ router.put(
   })
 );
 
-router.delete('/:id', verifyToken, requireAdmin, [param('id').isString()], asyncHandler(async (req, res) => {
+router.delete('/:id', verifyToken, requireAdminPageAccess('news'), [param('id').isString()], asyncHandler(async (req, res) => {
   const deleted = await News.findByIdAndDelete(req.params.id);
   if (!deleted) throw notFoundErrorHandler('News');
   res.json({ success: true, message: 'News deleted' });
 }));
 
-// GET /api/news/:id/applications - Get applications for a news item (Admin/Mentor only)
+// GET /api/news/:id/applications - Get applications for a news item
 router.get(
   '/:id/applications',
   verifyToken,
-  requireMentor,
+  requireAdminPageAccess('news'),
   [
     param('id').isString(),
     query('status').optional().isIn(['submitted', 'reviewed', 'accepted', 'rejected', 'waitlisted', 'withdrawn']),
@@ -589,11 +589,11 @@ router.get(
   })
 );
 
-// PUT /api/news/:id/applications/:applicationId/status - Update application status (Admin/Mentor only)
+// PUT /api/news/:id/applications/:applicationId/status - Update application status
 router.put(
   '/:id/applications/:applicationId/status',
   verifyToken,
-  requireMentor,
+  requireAdminPageAccess('news'),
   [
     param('id').isString(),
     param('applicationId').isString(),

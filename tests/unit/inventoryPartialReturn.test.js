@@ -18,6 +18,7 @@ jest.mock('../../src/middleware/auth', () => ({
   optionalAuth: (_req, _res, next) => next(),
   requireTeamMember: (_req, _res, next) => next(),
   requireAdmin: (_req, res) => res.status(403).json({ success: false }),
+  requireAdminPageAccess: () => (_req, res) => res.status(403).json({ success: false }),
 }));
 
 jest.mock('../../src/models/Equipment', () => ({

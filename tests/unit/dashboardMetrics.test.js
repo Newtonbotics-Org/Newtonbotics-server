@@ -35,7 +35,10 @@ jest.mock('../../src/models/ProjectRequest', () => ({ countDocuments: jest.fn(),
 jest.mock('../../src/models/Workshop', () => ({ countDocuments: jest.fn(), aggregate: jest.fn() }));
 jest.mock('../../src/models/Event', () => ({ countDocuments: jest.fn(), aggregate: jest.fn() }));
 jest.mock('../../src/models/News', () => ({ countDocuments: jest.fn() }));
-jest.mock('../../src/models/Equipment', () => ({ countDocuments: jest.fn(), aggregate: jest.fn() }));
+jest.mock('../../src/models/Equipment', () => ({ countDocuments: jest.fn(), aggregate: jest.fn(), find: jest.fn() }));
+jest.mock('../../src/models/EquipmentCategory', () => ({ countDocuments: jest.fn(async () => 0) }));
+jest.mock('../../src/models/ComponentRequest', () => ({ countDocuments: jest.fn(async () => 0), find: jest.fn() }));
+jest.mock('../../src/models/FabricationOrder', () => ({ countDocuments: jest.fn(async () => 0), find: jest.fn() }));
 jest.mock('../../src/models/ContactSubmission', () => ({ countDocuments: jest.fn() }));
 jest.mock('../../src/models/NewsletterSubscription', () => ({ countDocuments: jest.fn() }));
 jest.mock('../../src/models/Notification', () => ({ countDocuments: jest.fn(), aggregate: jest.fn() }));

@@ -1,0 +1,63 @@
+const SUBROLE_ALIASES = Object.freeze({
+  inventory_management: 'inventory_manager',
+});
+
+const FULL_ACCESS_SUBROLES = new Set(['lab_president', 'lab_vice_president']);
+
+const ADMIN_ROLE_PAGE_MATRIX = Object.freeze({
+  lab_president: ['*'],
+  lab_vice_president: ['*'],
+  event_manager: ['dashboard', 'events', 'achievements', 'inventory'],
+  project_manager: ['dashboard', 'achievements', 'projects', 'project_requests', 'project_inventory'],
+  finance_manager: ['dashboard', 'inventory', 'project_inventory', 'orders'],
+  social_media_manager: ['dashboard', 'events', 'news', 'achievements', 'media', 'contact'],
+  inventory_manager: ['dashboard', 'events', 'inventory', 'project_inventory'],
+});
+
+function normalizeSubrole(value) {
+  const normalized = String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  return SUBROLE_ALIASES[normalized] || normalized;
+}
+
+function getNormalizedSubroles(user) {
+  if (!user || user.role !== 'team_member' || !Array.isArray(user.subroles)) {
+    return [];
+  }
+  return user.subroles.map(normalizeSubrole).filter(Boolean);
+}
+
+function hasFullAdminAccess(user) {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (Array.isArray(user.permissions) && user.permissions.includes('system:admin')) {
+    return true;
+  }
+  return getNormalizedSubroles(user).some((subrole) => FULL_ACCESS_SUBROLES.has(subrole));
+}
+
+function hasAdminPagePermission(user, pageKey) {
+  if (!user || !pageKey) return false;
+  if (hasFullAdminAccess(user)) return true;
+
+  const subroles = getNormalizedSubroles(user);
+  for (const subrole of subroles) {
+    const allowed = ADMIN_ROLE_PAGE_MATRIX[subrole];
+    if (!Array.isArray(allowed)) continue;
+    if (allowed.includes('*') || allowed.includes(pageKey)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+module.exports = {
+  ADMIN_ROLE_PAGE_MATRIX,
+  FULL_ACCESS_SUBROLES,
+  normalizeSubrole,
+  getNormalizedSubroles,
+  hasFullAdminAccess,
+  hasAdminPagePermission,
+};
