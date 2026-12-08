@@ -191,6 +191,24 @@ describe('Admin Role-Based Page & API Authorization Matrix', () => {
       .set('x-test-subroles', 'unknown_role');
     expect(denied.status).toBe(403);
 
+    // Full-admin roles (admin, lab_president, lab_vice_president) all receive full dashboard summary
+    for (const fullAdmin of [
+      { role: 'admin', subroles: '' },
+      { role: 'team_member', subroles: 'lab_president' },
+      { role: 'team_member', subroles: 'lab_vice_president' },
+    ]) {
+      const fullRes = await request(app)
+        .get('/api/admin/dashboard/summary?includeCharts=false')
+        .set('Authorization', 'Bearer tok')
+        .set('x-test-role', fullAdmin.role)
+        .set('x-test-subroles', fullAdmin.subroles);
+      expect(fullRes.status).toBe(200);
+      expect(fullRes.body.data.permissions.users).toBe(true);
+      expect(fullRes.body.data.permissions.orders).toBe(true);
+      expect(fullRes.body.data.permissions.inventory).toBe(true);
+      expect(fullRes.body.data.overview.totalUsers).toBeDefined();
+    }
+
     // Finance Manager sees inventory & orders, NOT users, projects, events, or news
     const finRes = await request(app)
       .get('/api/admin/dashboard/summary?includeCharts=false')
