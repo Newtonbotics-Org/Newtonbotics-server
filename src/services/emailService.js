@@ -25,7 +25,7 @@ async function sendEmail({ to, subject, html, text }) {
   if (!isBrevoConfigured()) {
     logger.warn('BREVO_API_KEY not configured. Logging email instead.');
     logger.info(`EMAIL to=${to} subject=${subject}\n${text || html}`);
-    return { mocked: true };
+    return { sent: false, mocked: true };
   }
 
   const recipients = parseRecipients(to);
@@ -70,7 +70,7 @@ async function sendEmail({ to, subject, html, text }) {
     }
 
     logger.info(`Email sent via Brevo to ${to}: ${data.messageId || 'ok'}`);
-    return data;
+    return { sent: true, ...data };
   } catch (err) {
     if (err.code === 'EMAIL_SEND_FAILED') {
       throw err;
@@ -456,6 +456,7 @@ module.exports.sendNewsletterCampaign = sendNewsletterCampaign;
 module.exports.sendTestNewsletter = sendTestNewsletter;
 
 function formatServiceLabel(serviceType) {
+  if (serviceType === 'doom_special') return 'Doom Special';
   return serviceType === 'laser_engraving' ? 'Laser Engraving' : '3D Printing';
 }
 
@@ -465,8 +466,19 @@ function buildTrackingLink(trackingToken) {
 }
 
 async function sendFabricationOrderReceivedEmail({ order, trackingToken }) {
+  if (!order?.customerEmail) {
+    return { skipped: true, sent: false };
+  }
   const trackingUrl = buildTrackingLink(trackingToken);
   const serviceLabel = formatServiceLabel(order.serviceType);
+  const doomMetaHtml =
+    order.serviceType === 'doom_special'
+      ? `<br/><strong>Quantity:</strong> ${escapeHtml(order.quantity || 1)}<br/><strong>Estimated Preparation Time:</strong> ${escapeHtml(order.estimatedPrepTime || '3–4 days')}`
+      : '';
+  const doomMetaText =
+    order.serviceType === 'doom_special'
+      ? `\nQuantity: ${order.quantity || 1}\nEstimated Preparation Time: ${order.estimatedPrepTime || '3–4 days'}`
+      : '';
   const subject = `Order Received: ${order.orderReference} (${serviceLabel})`;
   const html = `
     <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827;">
@@ -476,16 +488,19 @@ async function sendFabricationOrderReceivedEmail({ order, trackingToken }) {
       <p><strong>Order Reference:</strong> ${escapeHtml(order.orderReference)}<br/>
          <strong>Service:</strong> ${escapeHtml(serviceLabel)}<br/>
          <strong>Model:</strong> ${escapeHtml(order.modelName)}<br/>
-         <strong>Status:</strong> ${escapeHtml(order.status)}</p>
-      <p>You will receive a quotation email once your model has been reviewed.</p>
+         <strong>Status:</strong> ${escapeHtml(order.status)}${doomMetaHtml}</p>
+      <p>You will receive a quotation email once your order has been reviewed.</p>
       <p><a href="${escapeHtml(trackingUrl)}">Track your order status</a></p>
     </div>
   `;
-  const text = `Order Received: ${order.orderReference}\nService: ${serviceLabel}\nModel: ${order.modelName}\nStatus: ${order.status}\nTrack your order: ${trackingUrl}`;
+  const text = `Order Received: ${order.orderReference}\nService: ${serviceLabel}\nModel: ${order.modelName}\nStatus: ${order.status}${doomMetaText}\nTrack your order: ${trackingUrl}`;
   return sendEmail({ to: order.customerEmail, subject, html, text });
 }
 
 async function sendFabricationQuotationEmail({ order, trackingToken, paymentQrUrl, paymentInstructions }) {
+  if (!order?.customerEmail) {
+    return { skipped: true, sent: false };
+  }
   const trackingUrl = buildTrackingLink(trackingToken);
   const serviceLabel = formatServiceLabel(order.serviceType);
   const subject = `Quotation Ready: ${order.orderReference} (₹${order.quotedAmount})`;
@@ -510,6 +525,9 @@ async function sendFabricationQuotationEmail({ order, trackingToken, paymentQrUr
 }
 
 async function sendFabricationPaymentConfirmedEmail({ order, trackingToken }) {
+  if (!order?.customerEmail) {
+    return { skipped: true, sent: false };
+  }
   const trackingUrl = buildTrackingLink(trackingToken);
   const serviceLabel = formatServiceLabel(order.serviceType);
   const deliveryStr = order.estimatedDeliveryDate
@@ -530,6 +548,9 @@ async function sendFabricationPaymentConfirmedEmail({ order, trackingToken }) {
 }
 
 async function sendFabricationStatusEmail({ order, trackingToken, statusLabel, reason }) {
+  if (!order?.customerEmail) {
+    return { skipped: true, sent: false };
+  }
   const trackingUrl = buildTrackingLink(trackingToken);
   const serviceLabel = formatServiceLabel(order.serviceType);
   const subject = `Order ${statusLabel}: ${order.orderReference}`;
