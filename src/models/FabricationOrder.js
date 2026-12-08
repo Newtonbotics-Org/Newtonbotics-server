@@ -98,6 +98,12 @@ const fabricationOrderSchema = new mongoose.Schema(
     internalNotes: { type: String, trim: true, maxlength: 2000 },
     completedAt: { type: Date },
 
+    isDeleted: { type: Boolean, default: false, index: true },
+    deletedAt: { type: Date, default: null },
+    deletedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    deletedByName: { type: String, trim: true, maxlength: 150, default: '' },
+    deleteReason: { type: String, trim: true, maxlength: 500, default: '' },
+
     auditHistory: [auditEntrySchema],
   },
   { timestamps: true, strict: 'throw' }

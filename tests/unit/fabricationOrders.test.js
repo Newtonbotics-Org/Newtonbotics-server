@@ -65,17 +65,26 @@ jest.mock('../../src/models/FabricationOrder', () => {
       mockStore.set(id, record);
       return record;
     }),
-    find: jest.fn(() => makeQuery(Array.from(mockStore.values()))),
+    find: jest.fn((filter = {}) => {
+      const items = Array.from(mockStore.values()).filter((item) => {
+        if (filter.isDeleted?.$ne === true && item.isDeleted) return false;
+        return true;
+      });
+      return makeQuery(items);
+    }),
     findById: jest.fn((id) => makeQuery(mockStore.get(id) || null)),
     findOne: jest.fn((filter) => {
-      const found = Array.from(mockStore.values()).find(
-        (item) => item.trackingTokenHash === filter.trackingTokenHash
-      );
+      const found = Array.from(mockStore.values()).find((item) => {
+        if (item.trackingTokenHash !== filter.trackingTokenHash) return false;
+        if (filter.isDeleted?.$ne === true && item.isDeleted) return false;
+        return true;
+      });
       return makeQuery(found || null);
     }),
     findOneAndUpdate: jest.fn(async (filter, update) => {
       const existing = mockStore.get(filter._id);
       if (!existing) return null;
+      if (filter.isDeleted?.$ne === true && existing.isDeleted) return null;
       if (filter.status) {
         if (typeof filter.status === 'string' && existing.status !== filter.status) return null;
         if (filter.status.$in && !filter.status.$in.includes(existing.status)) return null;
@@ -553,5 +562,138 @@ describe('Fabrication Orders API & Workflow', () => {
     } finally {
       delete process.env.DOOM_SPECIAL_ENABLED;
     }
+  });
+
+  test('Doom Special enforces Indian mobile & email validation and normalizes before saving', async () => {
+    const app = createApp();
+    const initialCount = mockStore.size;
+
+    const badPhones = ['12345', '1234567890', '9999999999', '98765abc10', '+14155552671'];
+    for (const badPhone of badPhones) {
+      const res = await request(app).post('/api/fabrication-orders').send({
+        customerName: 'Victor Von Doom',
+        customerPhone: badPhone,
+        customerEmail: 'victor@latveria.edu.in',
+        serviceType: 'doom_special',
+        quantity: 1,
+      });
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+    }
+
+    const badEmails = ['not-an-email', 'a..b@example.com', 'user@localhost', 'user@-bad.com'];
+    for (const badEmail of badEmails) {
+      const res = await request(app).post('/api/fabrication-orders').send({
+        customerName: 'Victor Von Doom',
+        customerPhone: '+91 98765 43210',
+        customerEmail: badEmail,
+        serviceType: 'doom_special',
+        quantity: 1,
+      });
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+    }
+
+    expect(mockStore.size).toBe(initialCount);
+
+    for (const rawPhone of ['9876543210', '919876543210', ' +91 98765-43210 ']) {
+      const okRes = await request(app).post('/api/fabrication-orders').send({
+        customerName: '  Victor Von Doom  ',
+        customerPhone: rawPhone,
+        customerEmail: '  Victor+Doom@Rishihood.Edu.In  ',
+        serviceType: 'doom_special',
+        quantity: 2,
+      });
+      expect(okRes.status).toBe(201);
+      const savedOrder = Array.from(mockStore.values()).pop();
+      expect(savedOrder.customerPhone).toBe('+919876543210');
+      expect(savedOrder.customerEmail).toBe('victor+doom@rishihood.edu.in');
+      expect(savedOrder.customerName).toBe('Victor Von Doom');
+    }
+  });
+
+  test('Admin order soft deletion enforces authorization, preserves financial/audit records, and blocks access', async () => {
+    const app = createApp();
+
+    const createRes = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Doom Test Buyer',
+      customerPhone: '+91 98765 43210',
+      customerEmail: 'buyer@rishihood.edu.in',
+      serviceType: 'doom_special',
+      quantity: 2,
+    });
+    expect(createRes.status).toBe(201);
+    const trackingToken = createRes.body.data.trackingToken;
+    const createdOrder = Array.from(mockStore.values()).find(
+      (o) => o.orderReference === createRes.body.data.orderReference
+    );
+    expect(createdOrder).toBeDefined();
+
+    // Quote the order first to verify financial records remain preserved after soft delete
+    const quoteRes = await request(app)
+      .post(`/api/fabrication-orders/admin/${createdOrder._id}/quote`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'team_member')
+      .set('x-test-subroles', 'finance_manager')
+      .send({});
+    expect(quoteRes.status).toBe(200);
+    expect(quoteRes.body.data.item.quotedAmount).toBe(1698);
+
+    // Unauthenticated and unauthorized roles cannot delete
+    const unauthRes = await request(app).delete(`/api/fabrication-orders/admin/${createdOrder._id}`);
+    expect(unauthRes.status).toBe(401);
+
+    const forbiddenRes = await request(app)
+      .delete(`/api/fabrication-orders/admin/${createdOrder._id}`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'team_member')
+      .set('x-test-subroles', 'event_manager');
+    expect(forbiddenRes.status).toBe(403);
+
+    // Nonexistent order returns 404
+    const missingRes = await request(app)
+      .delete('/api/fabrication-orders/admin/507f1f77bcf86cd7994390ff')
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'admin');
+    expect(missingRes.status).toBe(404);
+
+    // Authorized deletion soft-deletes and preserves quotedAmount & auditHistory
+    const deleteRes = await request(app)
+      .delete(`/api/fabrication-orders/admin/${createdOrder._id}`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'team_member')
+      .set('x-test-subroles', 'finance_manager')
+      .send({ reason: 'Duplicate test order' });
+    expect(deleteRes.status).toBe(200);
+    expect(deleteRes.body.success).toBe(true);
+
+    const stored = mockStore.get(createdOrder._id);
+    expect(stored.isDeleted).toBe(true);
+    expect(stored.quotedAmount).toBe(1698);
+    expect(stored.deleteReason).toBe('Duplicate test order');
+    expect(stored.auditHistory.some((entry) => entry.action === 'order_deleted')).toBe(true);
+
+    // Deleted order is hidden from admin list, admin detail, public tracking, and second delete
+    const listRes = await request(app)
+      .get('/api/fabrication-orders/admin')
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'admin');
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.data.items.some((item) => item._id === createdOrder._id)).toBe(false);
+
+    const detailRes = await request(app)
+      .get(`/api/fabrication-orders/admin/${createdOrder._id}`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'admin');
+    expect(detailRes.status).toBe(404);
+
+    const trackRes = await request(app).get(`/api/fabrication-orders/track/${trackingToken}`);
+    expect(trackRes.status).toBe(404);
+
+    const secondDelete = await request(app)
+      .delete(`/api/fabrication-orders/admin/${createdOrder._id}`)
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'admin');
+    expect(secondDelete.status).toBe(404);
   });
 });
