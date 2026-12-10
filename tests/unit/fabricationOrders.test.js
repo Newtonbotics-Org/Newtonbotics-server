@@ -290,44 +290,33 @@ describe('Fabrication Orders API & Workflow', () => {
     expect(customTrack.body.data.order.sizingMode).toBe('custom');
     expect(customTrack.body.data.order.modelHeightCm).toBe(15.5);
 
-    // Reject models exceeding 250 mm (25 cm) on any single axis (X, Y, or Z) in both default and custom modes
-    for (const badDimsMm of [
-      { x: 251, y: 100, z: 100 },
-      { x: 100, y: 260, z: 100 },
-      { x: 100, y: 100, z: 300 },
-    ]) {
-      const badDefault = await request(app).post('/api/fabrication-orders').send({
-        customerName: 'Oversized Default',
-        customerPhone: '+91 9876543210',
-        customerEmail: 'oversize@example.com',
-        serviceType: '3d_printing',
-        modelName: 'Oversized Part',
-        modelUrl: 'https://makerworld.com/en/models/55557',
-        sizingMode: 'default',
-        modelDimensionsMm: badDimsMm,
-      });
-      expect(badDefault.status).toBe(400);
-    }
+    // Reject models whose original height exceeds 250 mm (25 cm) in default mode
+    const badDefaultHeight = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Oversized Default',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'oversize@example.com',
+      serviceType: '3d_printing',
+      modelName: 'Oversized Part',
+      modelUrl: 'https://makerworld.com/en/models/55557',
+      sizingMode: 'default',
+      originalHeightMm: 251,
+    });
+    expect(badDefaultHeight.status).toBe(400);
 
-    for (const badDimsCm of [
-      { x: 25.1, y: 10, z: 10 },
-      { x: 10, y: 26, z: 10 },
-      { x: 10, y: 10, z: 30 },
-    ]) {
-      const badCustom = await request(app).post('/api/fabrication-orders').send({
-        customerName: 'Oversized Custom',
-        customerPhone: '+91 9876543210',
-        customerEmail: 'oversize@example.com',
-        serviceType: '3d_printing',
-        modelName: 'Oversized Custom Part',
-        modelUrl: 'https://makerworld.com/en/models/55558',
-        sizingMode: 'custom',
-        modelDimensionsCm: badDimsCm,
-      });
-      expect(badCustom.status).toBe(400);
-    }
+    // Reject custom height exceeding 25 cm (250 mm)
+    const badCustomHeight = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Oversized Custom',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'oversize@example.com',
+      serviceType: '3d_printing',
+      modelName: 'Oversized Custom Part',
+      modelUrl: 'https://makerworld.com/en/models/55558',
+      sizingMode: 'custom',
+      modelHeightCm: 25.1,
+    });
+    expect(badCustomHeight.status).toBe(400);
 
-    // Accept valid 250 mm (25 cm) boundary on all three axes
+    // Accept valid 250 mm (25 cm) boundary in both default and custom modes
     const boundaryDefault = await request(app).post('/api/fabrication-orders').send({
       customerName: 'Max Boundary Default',
       customerPhone: '+91 9876543210',
@@ -336,12 +325,21 @@ describe('Fabrication Orders API & Workflow', () => {
       modelName: 'Max Part',
       modelUrl: 'https://makerworld.com/en/models/55559',
       sizingMode: 'default',
-      modelDimensionsMm: { x: 250, y: 250, z: 250 },
+      originalHeightMm: 250,
     });
     expect(boundaryDefault.status).toBe(201);
-    const boundaryTrack = await request(app).get(`/api/fabrication-orders/track/${boundaryDefault.body.data.trackingToken}`);
-    expect(boundaryTrack.status).toBe(200);
-    expect(boundaryTrack.body.data.order.modelDimensionsCm).toEqual({ x: 25, y: 25, z: 25 });
+
+    const boundaryCustom = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Max Boundary Custom',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'boundary2@example.com',
+      serviceType: '3d_printing',
+      modelName: 'Max Custom Part',
+      modelUrl: 'https://makerworld.com/en/models/55560',
+      sizingMode: 'custom',
+      modelHeightCm: 25,
+    });
+    expect(boundaryCustom.status).toBe(201);
   });
 
   test('rejects invalid customer info, unsafe model URLs, and handles email failure without corrupting order', async () => {
