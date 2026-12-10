@@ -2,7 +2,7 @@ const PRINTING_RATES = Object.freeze({
   baseCharge: 50,
   perGramRate: 1.4,
   freeMinutes: 60,
-  additionalMinuteRate: 0.25,
+  additionalMinuteRate: 0.3,
   freeColours: 1,
   additionalColourRate: 30,
 });
@@ -65,9 +65,17 @@ function resolvePrintMinutes({ printTimeHours, printTimeMinutes, printHours, tot
 }
 
 /**
+ * Round an exact INR amount to the nearest ₹10:
+ * remainder below ₹5 rounds down; remainder of ₹5 or above rounds up.
+ */
+function roundToNearestTen(amount) {
+  return Math.round(amount / 10) * 10;
+}
+
+/**
  * Calculate 3D printing quotation in INR.
- * First 60 minutes are free; every minute after 60 minutes is ₹0.25.
- * Fractional total rupees are rounded to the nearest integer rupee (Math.round).
+ * First 60 minutes are free; every minute after 60 minutes is ₹0.30.
+ * Complete exact total is rounded to the nearest ₹10.
  */
 function calculate3DPrintingPrice({
   weightGrams,
@@ -103,7 +111,8 @@ function calculate3DPrintingPrice({
   const weightCharge = Math.round(weight * PRINTING_RATES.perGramRate * 100) / 100;
   const timeCharge = Math.round(billableMinutes * PRINTING_RATES.additionalMinuteRate * 100) / 100;
   const colourCharge = additionalColours * PRINTING_RATES.additionalColourRate;
-  const total = Math.round(baseCharge + weightCharge + timeCharge + colourCharge);
+  const exactTotal = Math.round((baseCharge + weightCharge + timeCharge + colourCharge) * 100) / 100;
+  const total = roundToNearestTen(exactTotal);
 
   return {
     baseCharge,
@@ -116,6 +125,7 @@ function calculate3DPrintingPrice({
     billableMinutes,
     printTimeHours: resolvedTime.printTimeHours,
     printTimeMinutes: resolvedTime.printTimeMinutes,
+    exactTotal,
     total,
   };
 }
@@ -254,7 +264,7 @@ function getRateCard() {
   return {
     currency: 'INR',
     roundingPolicy:
-      'First 60 minutes of print time are free; every additional minute is ₹0.25 without rounding up to the hour; final rupee total is rounded to the nearest rupee.',
+      'First 60 minutes of print time are free; every additional minute is ₹0.30 without rounding up to the hour; final total is rounded to the nearest ₹10 (remainder below ₹5 rounds down, ₹5 or above rounds up).',
     printing: { ...PRINTING_RATES },
     laserEngraving: { ...LASER_ENGRAVING_RATES },
     doomSpecial: { ...DOOM_SPECIAL_RATES },
@@ -270,4 +280,5 @@ module.exports = {
   calculateDoomSpecialPrice,
   calculateOrderQuotation,
   getRateCard,
+  roundToNearestTen,
 };

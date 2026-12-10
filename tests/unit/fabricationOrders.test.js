@@ -134,40 +134,41 @@ function createApp() {
 }
 
 describe('Fabrication Pricing Rules', () => {
-  test('calculates minute-based print time charges accurately across all examples', () => {
+  test('calculates minute-based print time charges accurately at ₹0.30/min after 60 min', () => {
     expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 0, printTimeMinutes: 30, colourCount: 1 }).timeCharge).toBe(0);
     expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 0, colourCount: 1 }).timeCharge).toBe(0);
-    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 1, colourCount: 1 }).timeCharge).toBe(0.25);
-    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 30, colourCount: 1 }).timeCharge).toBe(7.5);
-    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 2, printTimeMinutes: 0, colourCount: 1 }).timeCharge).toBe(15);
-    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 6, printTimeMinutes: 32, colourCount: 1 }).timeCharge).toBe(83);
-
-    const exactExample = calculate3DPrintingPrice({
-      weightGrams: 80,
-      printTimeHours: 6,
-      printTimeMinutes: 32,
-      colourCount: 1,
-    });
-    expect(exactExample.baseCharge).toBe(50);
-    expect(exactExample.weightCharge).toBe(112);
-    expect(exactExample.timeCharge).toBe(83);
-    expect(exactExample.colourCharge).toBe(0);
-    expect(exactExample.totalMinutes).toBe(392);
-    expect(exactExample.freeMinutes).toBe(60);
-    expect(exactExample.billableMinutes).toBe(332);
-    expect(exactExample.total).toBe(245);
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 1, colourCount: 1 }).timeCharge).toBe(0.3);
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 30, colourCount: 1 }).timeCharge).toBe(9);
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 2, printTimeMinutes: 0, colourCount: 1 }).timeCharge).toBe(18);
+    expect(calculate3DPrintingPrice({ weightGrams: 80, printTimeHours: 7, printTimeMinutes: 0, colourCount: 1 }).timeCharge).toBe(108);
 
     // Allows 0 hours and 0 minutes
-    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 0, printTimeMinutes: 0, colourCount: 1 }).total).toBe(64);
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 0, printTimeMinutes: 0, colourCount: 1 }).exactTotal).toBe(64);
+    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 0, printTimeMinutes: 0, colourCount: 1 }).total).toBe(60);
   });
 
-  test('rounds final rupee totals to nearest rupee and rejects invalid hours or minutes', () => {
-    // 10g (14) + 50 + 1h1m (0.25) = 64.25 -> 64
-    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 1, colourCount: 1 }).total).toBe(64);
-    // 10g (14) + 50 + 1h2m (0.50) = 64.50 -> 65
-    expect(calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 2, colourCount: 1 }).total).toBe(65);
-    // 10.5g -> 14.7 + 50 = 64.7 -> rounds to 65
-    expect(calculate3DPrintingPrice({ weightGrams: 10.5, printTimeHours: 1, printTimeMinutes: 0, colourCount: 1 }).total).toBe(65);
+  test('verifies all four sample calculations and rounds final total to nearest ₹10', () => {
+    const sample1 = calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: 0, colourCount: 1 });
+    expect(sample1.exactTotal).toBe(64);
+    expect(sample1.total).toBe(60);
+
+    const sample2 = calculate3DPrintingPrice({ weightGrams: 50, printTimeHours: 3, printTimeMinutes: 0, colourCount: 2 });
+    expect(sample2.exactTotal).toBe(186);
+    expect(sample2.total).toBe(190);
+
+    const sample3 = calculate3DPrintingPrice({ weightGrams: 80, printTimeHours: 7, printTimeMinutes: 0, colourCount: 1 });
+    expect(sample3.exactTotal).toBe(270);
+    expect(sample3.total).toBe(270);
+
+    const sample4 = calculate3DPrintingPrice({ weightGrams: 269, printTimeHours: 11, printTimeMinutes: 30, colourCount: 1 });
+    expect(sample4.exactTotal).toBe(615.6);
+    expect(sample4.total).toBe(620);
+
+    // Rounding boundary examples: 584 -> 580, 585 -> 590, 615.60 -> 620
+    const { roundToNearestTen } = require('../../src/services/fabricationPricingService');
+    expect(roundToNearestTen(584)).toBe(580);
+    expect(roundToNearestTen(585)).toBe(590);
+    expect(roundToNearestTen(615.6)).toBe(620);
 
     // Invalid minutes & hours
     expect(() => calculate3DPrintingPrice({ weightGrams: 10, printTimeHours: 1, printTimeMinutes: -1 })).toThrow();
@@ -324,7 +325,7 @@ describe('Fabrication Orders API & Workflow', () => {
       .send({ estimatedWeightGrams: 50, estimatedPrintTimeHours: 1, estimatedPrintTimeMinutes: 60 });
     expect(badMinQuote.status).toBe(400);
 
-    // Quote (50g, 3h 0m, 2 colours -> ₹180)
+    // Quote (50g, 3h 0m, 2 colours -> exact ₹186, rounded ₹190)
     const quoteRes = await request(app)
       .post(`/api/fabrication-orders/admin/${orderId}/quote`)
       .set('Authorization', 'Bearer tok')
@@ -332,7 +333,7 @@ describe('Fabrication Orders API & Workflow', () => {
       .set('x-test-subroles', 'lab_president')
       .send({ estimatedWeightGrams: 50, estimatedPrintTimeHours: 3, estimatedPrintTimeMinutes: 0 });
     expect(quoteRes.status).toBe(200);
-    expect(quoteRes.body.data.item.quotedAmount).toBe(180);
+    expect(quoteRes.body.data.item.quotedAmount).toBe(190);
     expect(quoteRes.body.data.item.pricingBreakdown.totalMinutes).toBe(180);
     expect(quoteRes.body.data.item.pricingBreakdown.billableMinutes).toBe(120);
     expect(quoteRes.body.data.item.status).toBe('Awaiting Payment');
