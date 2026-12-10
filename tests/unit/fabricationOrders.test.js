@@ -227,6 +227,70 @@ describe('Fabrication Orders API & Workflow', () => {
     expect((await request(app).get('/api/fabrication-orders/track/bad-token')).status).toBe(400);
   });
 
+  test('supports Default (Original Model Size) vs Custom Size and protects rate-card behind admin auth', async () => {
+    const app = createApp();
+
+    // Public unauthenticated rate-card is denied
+    const pubRateCard = await request(app).get('/api/fabrication-orders/rate-card');
+    expect(pubRateCard.status).toBe(401);
+
+    // Admin rate-card succeeds
+    const adminRateCard = await request(app)
+      .get('/api/fabrication-orders/admin/rate-card')
+      .set('Authorization', 'Bearer tok')
+      .set('x-test-role', 'admin');
+    expect(adminRateCard.status).toBe(200);
+    expect(adminRateCard.body.data.printing.additionalMinuteRate).toBe(0.3);
+
+    // Default sizing does not require modelHeightCm and ignores stray height values
+    const defaultRes = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Default Size User',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'default@example.com',
+      serviceType: '3d_printing',
+      modelName: 'Original Bracket',
+      modelUrl: 'https://makerworld.com/en/models/55555',
+      sizingMode: 'default',
+      modelHeightCm: 42,
+      colourCount: 1,
+    });
+    expect(defaultRes.status).toBe(201);
+
+    const defaultTrack = await request(app).get(`/api/fabrication-orders/track/${defaultRes.body.data.trackingToken}`);
+    expect(defaultTrack.status).toBe(200);
+    expect(defaultTrack.body.data.order.sizingMode).toBe('default');
+    expect(defaultTrack.body.data.order.modelHeightCm).toBeNull();
+
+    // Custom sizing requires valid modelHeightCm
+    const badCustomRes = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Custom Size User',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'custom@example.com',
+      serviceType: '3d_printing',
+      modelName: 'Scaled Bracket',
+      modelUrl: 'https://makerworld.com/en/models/55556',
+      sizingMode: 'custom',
+    });
+    expect(badCustomRes.status).toBe(400);
+
+    const okCustomRes = await request(app).post('/api/fabrication-orders').send({
+      customerName: 'Custom Size User',
+      customerPhone: '+91 9876543210',
+      customerEmail: 'custom@example.com',
+      serviceType: '3d_printing',
+      modelName: 'Scaled Bracket',
+      modelUrl: 'https://makerworld.com/en/models/55556',
+      sizingMode: 'custom',
+      modelHeightCm: 15.5,
+    });
+    expect(okCustomRes.status).toBe(201);
+
+    const customTrack = await request(app).get(`/api/fabrication-orders/track/${okCustomRes.body.data.trackingToken}`);
+    expect(customTrack.status).toBe(200);
+    expect(customTrack.body.data.order.sizingMode).toBe('custom');
+    expect(customTrack.body.data.order.modelHeightCm).toBe(15.5);
+  });
+
   test('rejects invalid customer info, unsafe model URLs, and handles email failure without corrupting order', async () => {
     const app = createApp();
     const badUrl = await request(app).post('/api/fabrication-orders').send({

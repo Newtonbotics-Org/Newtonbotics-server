@@ -133,6 +133,7 @@ function toPublicTrackingView(order) {
     orderReference: order.orderReference,
     serviceType: order.serviceType,
     modelName: order.modelName,
+    sizingMode: order.sizingMode || (order.modelHeightCm ? 'custom' : 'default'),
     modelHeightCm: order.modelHeightCm ?? null,
     quantity: order.quantity ?? 1,
     estimatedPrepTime: order.estimatedPrepTime || '',
@@ -185,6 +186,7 @@ const createOrderValidators = [
     .trim()
     .isURL({ protocols: ['http', 'https'], require_protocol: true })
     .isLength({ max: 1000 }),
+  body('sizingMode').optional({ nullable: true }).isIn(['default', 'custom']),
   body('modelHeightCm')
     .optional({ nullable: true, checkFalsy: true })
     .isFloat({ min: 0.1, max: 500 })
@@ -198,8 +200,12 @@ const createOrderValidators = [
   body('modelNotes').optional({ nullable: true }).isString().trim().isLength({ max: 2000 }),
 ];
 
-// Public: Get rate card
-router.get('/rate-card', (_req, res) => {
+// Admin-only: Get rate card (do not expose internal pricing configuration publicly)
+router.get('/rate-card', ...fabricationManagersOnly, (_req, res) => {
+  res.json({ success: true, data: getRateCard() });
+});
+
+router.get('/admin/rate-card', ...fabricationManagersOnly, (_req, res) => {
   res.json({ success: true, data: getRateCard() });
 });
 
@@ -218,6 +224,7 @@ router.post(
       serviceType,
       modelName,
       modelUrl,
+      sizingMode,
       modelHeightCm,
       engravingDimensions,
       engravingImages,
@@ -252,6 +259,8 @@ router.post(
       }
     }
 
+    let resolvedSizingMode = 'default';
+    let resolvedModelHeightCm;
     if (serviceType === '3d_printing') {
       if (!modelName || !String(modelName).trim()) {
         return res.status(400).json({ success: false, message: 'Model name is required for 3D printing orders' });
@@ -259,11 +268,24 @@ router.post(
       if (!modelUrl || !String(modelUrl).trim()) {
         return res.status(400).json({ success: false, message: 'Model URL is required for 3D printing orders' });
       }
-      if (!modelHeightCm || Number(modelHeightCm) <= 0) {
-        return res.status(400).json({
-          success: false,
-          message: 'Model height in centimetres is required for 3D printing orders',
-        });
+      if (sizingMode === 'custom') {
+        resolvedSizingMode = 'custom';
+        if (!modelHeightCm || Number(modelHeightCm) <= 0) {
+          return res.status(400).json({
+            success: false,
+            message: 'Model height in centimetres is required when custom sizing is selected',
+          });
+        }
+        resolvedModelHeightCm = Number(modelHeightCm);
+      } else if (sizingMode === 'default') {
+        resolvedSizingMode = 'default';
+        resolvedModelHeightCm = undefined;
+      } else if (modelHeightCm && Number(modelHeightCm) > 0) {
+        resolvedSizingMode = 'custom';
+        resolvedModelHeightCm = Number(modelHeightCm);
+      } else {
+        resolvedSizingMode = 'default';
+        resolvedModelHeightCm = undefined;
       }
     }
 
@@ -331,7 +353,8 @@ router.post(
       serviceType,
       modelName: resolvedModelName,
       modelUrl: resolvedModelUrl,
-      modelHeightCm: serviceType === '3d_printing' ? modelHeightCm || undefined : undefined,
+      sizingMode: serviceType === '3d_printing' ? resolvedSizingMode : undefined,
+      modelHeightCm: serviceType === '3d_printing' ? resolvedModelHeightCm : undefined,
       quantity: serviceType === 'doom_special' ? doomPricing.quantity : 1,
       estimatedPrepTime: serviceType === 'doom_special' ? DOOM_SPECIAL_RATES.estimatedPrepTime : '',
       engravingDimensions: serviceType === 'laser_engraving' ? engravingDimensions || '' : '',
