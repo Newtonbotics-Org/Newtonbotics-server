@@ -66,7 +66,12 @@ const fabricationOrderSchema = new mongoose.Schema(
     modelName: { type: String, trim: true, maxlength: 200, default: '' },
     modelUrl: { type: String, trim: true, maxlength: 1000, default: '' },
     sizingMode: { type: String, enum: ['default', 'custom'], default: 'default' },
-    modelHeightCm: { type: Number, min: 0.1, max: 500 },
+    modelHeightCm: { type: Number, min: 0.1, max: 25 },
+    modelDimensionsCm: {
+      x: { type: Number, min: 0.1, max: 25 },
+      y: { type: Number, min: 0.1, max: 25 },
+      z: { type: Number, min: 0.1, max: 25 },
+    },
     quantity: { type: Number, min: 1, max: 100, default: 1 },
     estimatedPrepTime: { type: String, trim: true, maxlength: 100, default: '' },
     engravingDimensions: { type: String, trim: true, maxlength: 120 },

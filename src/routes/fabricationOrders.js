@@ -135,6 +135,7 @@ function toPublicTrackingView(order) {
     modelName: order.modelName,
     sizingMode: order.sizingMode || (order.modelHeightCm ? 'custom' : 'default'),
     modelHeightCm: order.modelHeightCm ?? null,
+    modelDimensionsCm: order.modelDimensionsCm || null,
     quantity: order.quantity ?? 1,
     estimatedPrepTime: order.estimatedPrepTime || '',
     engravingDimensions: order.engravingDimensions || '',
@@ -189,8 +190,16 @@ const createOrderValidators = [
   body('sizingMode').optional({ nullable: true }).isIn(['default', 'custom']),
   body('modelHeightCm')
     .optional({ nullable: true, checkFalsy: true })
-    .isFloat({ min: 0.1, max: 500 })
-    .toFloat(),
+    .custom((value, { req }) => {
+      if (req.body?.sizingMode === 'default') return true;
+      const num = Number(value);
+      if (!Number.isFinite(num) || num < 0.1 || num > 25) {
+        throw new Error('Model height must be between 0.1 and 25 cm (250 mm)');
+      }
+      return true;
+    }),
+  body('modelDimensionsCm').optional({ nullable: true }).isObject(),
+  body('modelDimensionsMm').optional({ nullable: true }).isObject(),
   body('engravingDimensions').optional({ nullable: true }).isString().trim().isLength({ max: 120 }),
   body('engravingImages').optional().isArray({ min: 1, max: 20 }),
   body('colourCount').optional({ nullable: true }).isInt({ min: 1, max: 20 }).toInt(),
@@ -226,6 +235,8 @@ router.post(
       modelUrl,
       sizingMode,
       modelHeightCm,
+      modelDimensionsCm,
+      modelDimensionsMm,
       engravingDimensions,
       engravingImages,
       quantity,
@@ -261,6 +272,26 @@ router.post(
 
     let resolvedSizingMode = 'default';
     let resolvedModelHeightCm;
+    let resolvedDimensionsCm;
+
+    const validateAxes = (axesObj, maxLimit, divisor = 1) => {
+      if (!axesObj || typeof axesObj !== 'object' || Array.isArray(axesObj)) {
+        return { error: 'Model dimensions must be an object with x, y, and z values.' };
+      }
+      const parsed = {};
+      for (const axis of ['x', 'y', 'z']) {
+        const val = Number(axesObj[axis]);
+        if (!Number.isFinite(val) || val <= 0) {
+          return { error: `Model dimension ${axis.toUpperCase()} must be a positive number.` };
+        }
+        if (val > maxLimit) {
+          return { error: `Model dimension ${axis.toUpperCase()} exceeds the maximum allowed 25 cm (250 mm) limit.` };
+        }
+        parsed[axis] = Math.round((val / divisor) * 100) / 100;
+      }
+      return { value: parsed };
+    };
+
     if (serviceType === '3d_printing') {
       if (!modelName || !String(modelName).trim()) {
         return res.status(400).json({ success: false, message: 'Model name is required for 3D printing orders' });
@@ -268,21 +299,52 @@ router.post(
       if (!modelUrl || !String(modelUrl).trim()) {
         return res.status(400).json({ success: false, message: 'Model URL is required for 3D printing orders' });
       }
+
+      if (modelDimensionsMm !== undefined && modelDimensionsMm !== null) {
+        const mmCheck = validateAxes(modelDimensionsMm, 250, 10);
+        if (mmCheck.error) {
+          return res.status(400).json({ success: false, message: mmCheck.error });
+        }
+        resolvedDimensionsCm = mmCheck.value;
+      } else if (modelDimensionsCm !== undefined && modelDimensionsCm !== null) {
+        const cmCheck = validateAxes(modelDimensionsCm, 25, 1);
+        if (cmCheck.error) {
+          return res.status(400).json({ success: false, message: cmCheck.error });
+        }
+        resolvedDimensionsCm = cmCheck.value;
+      }
+
       if (sizingMode === 'custom') {
         resolvedSizingMode = 'custom';
-        if (!modelHeightCm || Number(modelHeightCm) <= 0) {
+        if (modelHeightCm !== undefined && modelHeightCm !== null && modelHeightCm !== '') {
+          const h = Number(modelHeightCm);
+          if (!Number.isFinite(h) || h <= 0 || h > 25) {
+            return res.status(400).json({
+              success: false,
+              message: 'Custom model height must be between 0.1 and 25 cm (250 mm)',
+            });
+          }
+          resolvedModelHeightCm = h;
+        } else if (resolvedDimensionsCm) {
+          resolvedModelHeightCm = resolvedDimensionsCm.z;
+        } else {
           return res.status(400).json({
             success: false,
-            message: 'Model height in centimetres is required when custom sizing is selected',
+            message: 'Model dimensions (X, Y, Z up to 25 cm) are required when custom sizing is selected',
           });
         }
-        resolvedModelHeightCm = Number(modelHeightCm);
       } else if (sizingMode === 'default') {
         resolvedSizingMode = 'default';
         resolvedModelHeightCm = undefined;
-      } else if (modelHeightCm && Number(modelHeightCm) > 0) {
+      } else if (resolvedDimensionsCm || (modelHeightCm && Number(modelHeightCm) > 0)) {
+        if (modelHeightCm && Number(modelHeightCm) > 25) {
+          return res.status(400).json({
+            success: false,
+            message: 'Model height cannot exceed 25 cm (250 mm)',
+          });
+        }
         resolvedSizingMode = 'custom';
-        resolvedModelHeightCm = Number(modelHeightCm);
+        resolvedModelHeightCm = resolvedDimensionsCm?.z ?? Number(modelHeightCm);
       } else {
         resolvedSizingMode = 'default';
         resolvedModelHeightCm = undefined;
@@ -355,6 +417,7 @@ router.post(
       modelUrl: resolvedModelUrl,
       sizingMode: serviceType === '3d_printing' ? resolvedSizingMode : undefined,
       modelHeightCm: serviceType === '3d_printing' ? resolvedModelHeightCm : undefined,
+      modelDimensionsCm: serviceType === '3d_printing' ? resolvedDimensionsCm : undefined,
       quantity: serviceType === 'doom_special' ? doomPricing.quantity : 1,
       estimatedPrepTime: serviceType === 'doom_special' ? DOOM_SPECIAL_RATES.estimatedPrepTime : '',
       engravingDimensions: serviceType === 'laser_engraving' ? engravingDimensions || '' : '',
