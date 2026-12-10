@@ -65,6 +65,7 @@ const fabricationOrderSchema = new mongoose.Schema(
     serviceType: { type: String, required: true, enum: SERVICE_TYPES, index: true },
     modelName: { type: String, trim: true, maxlength: 200, default: '' },
     modelUrl: { type: String, trim: true, maxlength: 1000, default: '' },
+    sizingMode: { type: String, enum: ['default', 'custom'], default: 'default' },
     modelHeightCm: { type: Number, min: 0.1, max: 500 },
     quantity: { type: Number, min: 1, max: 100, default: 1 },
     estimatedPrepTime: { type: String, trim: true, maxlength: 100, default: '' },
