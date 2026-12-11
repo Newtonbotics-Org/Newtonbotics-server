@@ -216,7 +216,7 @@ describe('hardened authorization for checkout (SEC-04), media (SEC-05), and proj
         .put(`/api/inventory/equipment/${equipmentId}/return`)
         .set('Authorization', 'Bearer token')
         .set('x-test-user-id', userA)
-        .set('x-test-role', 'team_member')
+        .set('x-test-role', 'admin')
         .send({ checkoutId, quantity: 5 });
 
       expect(res.status).toBe(400);

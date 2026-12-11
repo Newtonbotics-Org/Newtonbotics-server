@@ -9,6 +9,7 @@ const InventoryTransfer = require('../models/InventoryTransfer');
 const Project = require('../models/Project');
 const ProjectComponent = require('../models/ProjectComponent');
 const { computeEquipmentStatus } = require('../utils/equipmentStatus');
+const { hasFullAdminAccess, hasSubrole } = require('../config/adminPermissions');
 
 async function syncTransferredEquipmentStatus(equipmentDoc, session) {
   if (!equipmentDoc) return;
@@ -28,7 +29,12 @@ async function syncTransferredEquipmentStatus(equipmentDoc, session) {
 const router = express.Router();
 const validId = (value) => mongoose.Types.ObjectId.isValid(value);
 const hasPermission = (user, permissions) => (user?.permissions || []).some((permission) => permissions.includes(permission));
-const canReview = (user) => user && (user.role === 'admin' || hasPermission(user, ['approve:requests', 'manage:inventory']));
+const canReview = (user) => user && (
+  user.role === 'admin' ||
+  hasFullAdminAccess(user) ||
+  hasSubrole(user, 'inventory_manager') ||
+  hasPermission(user, ['approve:requests', 'manage:inventory'])
+);
 const checkValidation = (req) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) throw validationErrorHandler(errors);
@@ -58,9 +64,11 @@ router.post('/', verifyToken, [
   body('componentName').optional().isString().trim().isLength({ min: 2, max: 255 }),
   body('quantity').isInt({ min: 1 }).toInt(),
   body('purpose').isString().trim().isLength({ min: 1, max: 2000 }),
+  body('justification').optional({ nullable: true }).isString().trim().isLength({ max: 2000 }),
+  body('projectBomRef').optional({ nullable: true, checkFalsy: true }).custom(validId).withMessage('Invalid BoM reference'),
 ], asyncHandler(async (req, res) => {
   checkValidation(req);
-  const project = await Project.findById(req.body.projectId).select('title teamLeaderId');
+  const project = await Project.findById(req.body.projectId).select('title teamLeaderId sourceProjectRequestId');
   if (!project) throw notFoundErrorHandler('Project');
   if (project.teamLeaderId?.toString() !== req.user.id.toString()) {
     throw authorizationErrorHandler('Only the designated project team leader can request components');
@@ -81,6 +89,8 @@ router.post('/', verifyToken, [
     componentName,
     quantity: req.body.quantity,
     purpose: req.body.purpose.trim(),
+    justification: req.body.justification ? req.body.justification.trim() : '',
+    projectBomRef: req.body.projectBomRef || project.sourceProjectRequestId || null,
     auditTrail: [auditEntry('created', req.user.id, { requesterId: req.user.id, projectId: project._id, componentName, quantity: req.body.quantity, purpose: req.body.purpose.trim() }, req)],
   });
   res.status(201).json({ success: true, message: 'Component request submitted', data: { request } });
@@ -105,16 +115,41 @@ router.get('/', verifyToken, listValidators, asyncHandler(async (req, res) => {
   const filter = {};
   if (status) filter.status = status;
   if (projectId) filter.projectId = projectId;
-  const [items, total] = await Promise.all([
+  const [rawItems, total] = await Promise.all([
     ComponentRequest.find(filter)
       .populate('requesterId', 'firstName lastName email')
-      .populate('projectId', 'title')
+      .populate('projectId', 'title sourceProjectRequestId status')
       .populate('reviewerId', 'firstName lastName email')
       .populate('auditTrail.performedBy', 'firstName lastName email role')
       .sort({ createdAt: -1 }).limit(limit).skip(skip),
     ComponentRequest.countDocuments(filter),
   ]);
+  const nowMs = Date.now();
+  const items = rawItems.map((doc) => {
+    const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
+    const createdMs = obj.createdAt ? new Date(obj.createdAt).getTime() : nowMs;
+    const ageDays = Math.max(0, Math.floor((nowMs - createdMs) / (24 * 60 * 60 * 1000)));
+    return {
+      ...obj,
+      ageDays,
+      isAgedOver5Days: obj.status === 'pending' && ageDays > 5,
+    };
+  });
   res.json({ success: true, data: { items, pagination: { total, limit, skip, hasMore: total > skip + items.length } } });
+}));
+
+router.get('/transfers', verifyToken, asyncHandler(async (req, res) => {
+  if (!canReview(req.user)) throw authorizationErrorHandler('Component request reviewer permission required');
+  const filter = {};
+  if (req.query.projectId && validId(req.query.projectId)) filter.projectId = req.query.projectId;
+  const items = await InventoryTransfer.find(filter)
+    .populate('requesterId', 'firstName lastName email')
+    .populate('approvedBy', 'firstName lastName email')
+    .populate('projectId', 'title status')
+    .populate('equipmentId', 'name location')
+    .sort({ transferredAt: -1 })
+    .limit(200);
+  res.json({ success: true, data: { items } });
 }));
 
 router.post('/manual-transfer', verifyToken, requireAdmin, [

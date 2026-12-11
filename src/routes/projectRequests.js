@@ -500,6 +500,28 @@ router.post(
       delete payload.documentFormat;
     }
     
+    if (Array.isArray(req.body.bomItems) && req.body.bomItems.length > 0) {
+      const Equipment = require('../models/Equipment');
+      const eqIds = req.body.bomItems.map((b) => b.equipmentId).filter(Boolean);
+      const eqDocs = await Equipment.find({ _id: { $in: eqIds } }).select('name currentQuantity');
+      const eqMap = new Map(eqDocs.map((d) => [String(d._id), d]));
+      payload.bomItems = req.body.bomItems
+        .filter((b) => eqMap.has(String(b.equipmentId)) && Number(b.quantity) >= 1)
+        .map((b) => {
+          const eq = eqMap.get(String(b.equipmentId));
+          const qty = Math.floor(Number(b.quantity));
+          const available = Number(eq.currentQuantity || 0);
+          return {
+            equipmentId: eq._id,
+            itemName: eq.name,
+            quantity: qty,
+            availableQuantitySnapshot: available,
+            needsProcurement: qty > available,
+            notes: typeof b.notes === 'string' ? b.notes.trim().slice(0, 500) : '',
+          };
+        });
+    }
+
     const created = await ProjectRequest.create(payload);
     
     // Add audit trail entry for creation

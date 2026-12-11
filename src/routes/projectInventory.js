@@ -1,4 +1,5 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const { body, param, query, validationResult } = require('express-validator');
 const { verifyToken, requireStudent, requireProjectTeamMember, requireAdminPageAccess } = require('../middleware/auth');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
@@ -157,6 +158,108 @@ router.delete(
     );
     if (!item) throw notFoundErrorHandler('Project component');
     res.json({ success: true, message: 'Project component deleted' });
+  })
+);
+
+// Return completed project inventory back to General Lab
+router.post(
+  '/projects/:projectId/components/:componentId/return-to-lab',
+  verifyToken,
+  requireAdminPageAccess('project_inventory'),
+  projectIdParam,
+  param('componentId').isMongoId(),
+  body('quantity').optional().isInt({ min: 1 }).toInt(),
+  body('equipmentId').optional({ nullable: true, checkFalsy: true }).isMongoId(),
+  validateRequest,
+  loadProjectForAdmin,
+  asyncHandler(async (req, res) => {
+    if (req.project.status !== 'completed') {
+      return res.status(400).json({
+        success: false,
+        message: 'Components can only be returned to General Lab when the project is completed.',
+      });
+    }
+
+    const Equipment = require('../models/Equipment');
+    const InventoryTransfer = require('../models/InventoryTransfer');
+    const session = await mongoose.startSession();
+    let resultData;
+
+    try {
+      await session.withTransaction(async () => {
+        const component = await ProjectComponent.findOne({
+          _id: req.params.componentId,
+          projectId: req.project._id,
+          isDeleted: false,
+        }).session(session);
+        if (!component) throw notFoundErrorHandler('Project component');
+
+        const returnQty = Number(req.body.quantity ?? component.quantity);
+        if (!Number.isInteger(returnQty) || returnQty < 1 || returnQty > component.quantity) {
+          return res.status(400).json({
+            success: false,
+            message: `Return quantity must be between 1 and ${component.quantity}`,
+          });
+        }
+
+        let equipment = null;
+        if (req.body.equipmentId) {
+          equipment = await Equipment.findById(req.body.equipmentId).session(session);
+        } else {
+          equipment = await Equipment.findOne({ name: component.name }).session(session);
+        }
+        if (!equipment) {
+          throw notFoundErrorHandler('Matching General Lab equipment');
+        }
+
+        await Equipment.findByIdAndUpdate(
+          equipment._id,
+          { $inc: { currentQuantity: returnQty } },
+          { session, runValidators: true }
+        );
+
+        component.quantity -= returnQty;
+        if (component.quantity === 0) {
+          component.isDeleted = true;
+        }
+        component.auditTrail.push({
+          action: 'updated',
+          ...auditContext(req),
+          changes: { returnedToGeneralLab: returnQty, equipmentId: equipment._id },
+        });
+        await component.save({ session });
+
+        const transfer = await InventoryTransfer.create(
+          [
+            {
+              requesterId: req.user.id,
+              projectId: req.project._id,
+              equipmentId: equipment._id,
+              componentId: component._id,
+              componentName: component.name,
+              quantity: returnQty,
+              direction: 'to_general_lab',
+              notes: 'Returned from completed project to General Lab',
+              approvedBy: req.user.id,
+              transferredAt: new Date(),
+            },
+          ],
+          { session }
+        );
+
+        resultData = { component, transfer: transfer[0], returnedQuantity: returnQty };
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    if (resultData) {
+      res.json({
+        success: true,
+        message: 'Component returned to General Lab inventory',
+        data: resultData,
+      });
+    }
   })
 );
 

@@ -7,9 +7,9 @@ const FULL_ACCESS_SUBROLES = new Set(['lab_president', 'lab_vice_president']);
 const ADMIN_ROLE_PAGE_MATRIX = Object.freeze({
   lab_president: ['*'],
   lab_vice_president: ['*'],
-  event_manager: ['dashboard', 'events', 'achievements', 'inventory'],
-  project_manager: ['dashboard', 'achievements', 'projects', 'project_requests', 'project_inventory'],
-  finance_manager: ['dashboard', 'inventory', 'project_inventory', 'orders'],
+  event_manager: ['dashboard', 'events', 'achievements', 'inventory', 'reimbursements'],
+  project_manager: ['dashboard', 'achievements', 'projects', 'project_requests', 'project_inventory', 'reimbursements'],
+  finance_manager: ['dashboard', 'inventory', 'project_inventory', 'orders', 'reimbursements'],
   social_media_manager: ['dashboard', 'events', 'news', 'achievements', 'media', 'contact'],
   inventory_manager: ['dashboard', 'events', 'inventory', 'project_inventory'],
 });
@@ -53,6 +53,11 @@ function hasAdminPagePermission(user, pageKey) {
   return false;
 }
 
+function hasSubrole(user, target) {
+  const normalizedTarget = normalizeSubrole(target);
+  return getNormalizedSubroles(user).includes(normalizedTarget);
+}
+
 module.exports = {
   ADMIN_ROLE_PAGE_MATRIX,
   FULL_ACCESS_SUBROLES,
@@ -60,4 +65,5 @@ module.exports = {
   getNormalizedSubroles,
   hasFullAdminAccess,
   hasAdminPagePermission,
+  hasSubrole,
 };

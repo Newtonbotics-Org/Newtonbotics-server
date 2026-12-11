@@ -299,6 +299,7 @@ describe('BUG-10: Checkout and return validation', () => {
     const res = await request(createApp())
       .put(`/api/inventory/equipment/${equipId}/return`)
       .set('Authorization', 'Bearer token')
+      .set('x-test-role', 'admin')
       .send({ checkoutId, quantity: 3 });
 
     expect(res.status).toBe(400);

@@ -73,6 +73,16 @@ const projectRequestSchema = new mongoose.Schema(
         priority: { type: String, enum: ['low', 'medium', 'high', 'critical'], default: 'medium' },
       },
     ],
+    bomItems: [
+      {
+        equipmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Equipment', required: true },
+        itemName: { type: String, required: true, trim: true, maxlength: 255 },
+        quantity: { type: Number, required: true, min: 1 },
+        availableQuantitySnapshot: { type: Number, min: 0, default: 0 },
+        needsProcurement: { type: Boolean, default: false },
+        notes: { type: String, trim: true, maxlength: 500, default: '' },
+      },
+    ],
     // Soft deletion fields
     isDeleted: { type: Boolean, default: false, index: true },
     deletedAt: { type: Date },

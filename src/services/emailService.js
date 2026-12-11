@@ -674,9 +674,48 @@ async function sendFabricationStatusEmail({ order, trackingToken, statusLabel, r
   return sendEmail({ to: order.customerEmail, subject, html, text });
 }
 
+async function sendOverdueCheckoutReminderEmail({ userEmail, userName, equipmentName, quantity, expectedReturnDate, daysLate }) {
+  if (!userEmail) return { skipped: true, sent: false };
+  const dueStr = expectedReturnDate ? new Date(expectedReturnDate).toDateString() : 'N/A';
+  const subject = `Overdue Lab Equipment Reminder: ${equipmentName} (${daysLate} day${daysLate === 1 ? '' : 's'} late)`;
+  const html = `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827;">
+      <h2>Overdue Equipment Return Reminder</h2>
+      <p>Hi ${escapeHtml(userName || 'Member')},</p>
+      <p>Your checked-out lab item <strong>${escapeHtml(equipmentName)}</strong> (Qty: ${escapeHtml(quantity)}) was due on <strong>${escapeHtml(dueStr)}</strong> and is currently <strong>${escapeHtml(daysLate)} day${daysLate === 1 ? '' : 's'} overdue</strong>.</p>
+      <p>Please return the item to the NewtonBotics Lab or submit an extension request via <strong>My Activity → Checkouts</strong>.</p>
+    </div>
+  `;
+  const text = `Overdue Equipment Reminder: ${equipmentName} (Qty: ${quantity}) was due on ${dueStr} (${daysLate} days late). Please return it or request an extension.`;
+  return sendEmail({ to: userEmail, subject, html, text });
+}
+
+async function sendDamageLossNotificationEmail({ toEmails, equipmentName, reportType, memberName, reason, incidentDate }) {
+  const recipients = Array.isArray(toEmails) ? toEmails.filter(Boolean) : [toEmails].filter(Boolean);
+  if (recipients.length === 0) return { skipped: true, sent: false };
+  const dateStr = incidentDate ? new Date(incidentDate).toDateString() : new Date().toDateString();
+  const label = reportType === 'lost' ? 'Lost Equipment Report' : 'Damaged Equipment Report';
+  const subject = `[Action Required] ${label}: ${equipmentName}`;
+  const html = `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #111827;">
+      <h2>${escapeHtml(label)}</h2>
+      <p><strong>Item:</strong> ${escapeHtml(equipmentName)}<br/>
+         <strong>Reported By:</strong> ${escapeHtml(memberName || 'Member')}<br/>
+         <strong>Incident Date:</strong> ${escapeHtml(dateStr)}<br/>
+         <strong>Reason:</strong> ${escapeHtml(reason || 'Not specified')}</p>
+      <p>Please review this report in the Admin Panel under <strong>Inventory → Damaged / Lost</strong>.</p>
+    </div>
+  `;
+  const text = `${label}: ${equipmentName}\nReported by: ${memberName || 'Member'}\nDate: ${dateStr}\nReason: ${reason || 'Not specified'}`;
+  const results = await Promise.all(recipients.map((to) => sendEmail({ to, subject, html, text })));
+  return { sent: results.some((r) => r?.sent), results };
+}
+
 module.exports.sendFabricationOrderReceivedEmail = sendFabricationOrderReceivedEmail;
 module.exports.sendFabricationQuotationEmail = sendFabricationQuotationEmail;
 module.exports.sendFabricationPaymentConfirmedEmail = sendFabricationPaymentConfirmedEmail;
 module.exports.sendFabricationStatusEmail = sendFabricationStatusEmail;
 module.exports.resolvePaymentQrForEmail = resolvePaymentQrForEmail;
 module.exports.normalizeExternalQrImageUrl = normalizeExternalQrImageUrl;
+module.exports.sendOverdueCheckoutReminderEmail = sendOverdueCheckoutReminderEmail;
+module.exports.sendDamageLossNotificationEmail = sendDamageLossNotificationEmail;
