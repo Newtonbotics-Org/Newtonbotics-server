@@ -23,6 +23,8 @@ const componentRequestSchema = new mongoose.Schema({
   },
   approvedQuantity: { type: Number, min: 1, validate: { validator: (value) => value == null || Number.isInteger(value), message: 'Approved quantity must be a whole number' } },
   purpose: { type: String, required: true, trim: true, maxlength: 2000 },
+  justification: { type: String, trim: true, maxlength: 2000, default: '' },
+  projectBomRef: { type: mongoose.Schema.Types.ObjectId, ref: 'ProjectRequest', default: null },
   status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending', required: true, index: true },
   reviewerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   reviewNotes: { type: String, trim: true, maxlength: 2000 },

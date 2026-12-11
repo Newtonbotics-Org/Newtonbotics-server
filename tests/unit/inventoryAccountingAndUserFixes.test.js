@@ -126,6 +126,7 @@ describe('BUG-01, BUG-02, BUG-03, BUG-04 fixes', () => {
       const res = await request(createApp())
         .put(`/api/inventory/equipment/${equipId}/return`)
         .set('Authorization', 'Bearer token')
+        .set('x-test-role', 'admin')
         .set('x-test-user-id', String(objectIdA))
         .send({ checkoutId: chkId });
 
@@ -173,6 +174,7 @@ describe('BUG-01, BUG-02, BUG-03, BUG-04 fixes', () => {
       const res = await request(createApp())
         .put(`/api/inventory/equipment/${equipId}/return`)
         .set('Authorization', 'Bearer token')
+        .set('x-test-role', 'admin')
         .set('x-test-user-id', String(objectIdA))
         .send({ checkoutId: chkId, quantity: 3 });
 
@@ -200,6 +202,7 @@ describe('BUG-01, BUG-02, BUG-03, BUG-04 fixes', () => {
       const res = await request(createApp())
         .put(`/api/inventory/equipment/${equipId}/return`)
         .set('Authorization', 'Bearer token')
+        .set('x-test-role', 'admin')
         .set('x-test-user-id', String(objectIdA))
         .send({ checkoutId: chkId });
 

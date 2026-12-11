@@ -1,183 +1,77 @@
-# 🤖 NewtonBotics Backend
+# NewtonBotics Backend Server
 
-Robotics Club Management System Backend API
+The REST API and MongoDB backend for the NewtonBotics website (`Newtonbotics-frontend`) and admin panel (`Newtonbotics-admin`).
 
-## 🚀 Quick Start
+## Architecture
+
+- **Runtime**: Node.js (>= 18), Express, Mongoose (MongoDB).
+- **Authentication**: JWT access/refresh tokens (`src/middleware/auth.js`).
+- **Authorization**: Centralized server-side RBAC in `src/config/adminPermissions.js` and `src/middleware/auth.js`. Role checks always derive from the authenticated database user record, never from client-supplied role headers/fields.
+- **Role normalization**: `inventory_management` is normalized to `inventory_manager`. Full-admin privileges apply strictly to `admin`, `lab_president`, and `lab_vice_president`. Unknown roles fail closed.
+
+## Database Schema & Relationships
+
+- `Equipment` (`src/models/Equipment.js`): General Lab inventory with `condition` (`new | good | needs_repair | damaged | decommissioned`), `safetyTag` (`none | lithium | high_voltage | chemical`), `unitValue`, `minQuantity`, standardized `location`, and embedded `checkoutSchema` (`requested | approved | rejected | checked_out | overdue | returned | damaged | lost`, `expectedReturnDate`, `returnCondition`, `extensionRequest`, `damageLossReport`, `overdueReminderSentAt`).
+- `InventoryAudit` (`src/models/InventoryAudit.js`): Monthly physical count snapshots, variance percentage (`<= 3%` target), witness name, and audit history.
+- `DecommissionRequest` (`src/models/DecommissionRequest.js`): Dual-approval workflow requiring both `inventory_manager` and `finance_manager` approvals before marking equipment `decommissioned`.
+- `Reimbursement` (`src/models/Reimbursement.js`): Expense reimbursement lifecycle (`submitted -> manager_approved -> finance_approved -> paid | rejected`), bill URL, two-stage approvers, payment date/reference, and `daysOpen`/`daysToClose`.
+- `ProjectRequest` (`src/models/ProjectRequest.js`): Includes `bomItems[]` referencing `Equipment` with live stock snapshots and `needsProcurement` flags.
+- `ComponentRequest` & `InventoryTransfer`: Project component requests (`justification`, `projectBomRef`) and bidirectional transfer audit log (`to_project | to_general_lab`).
+
+## Key API Endpoints
+
+- **Inventory & Checkouts (`/api/inventory`)**
+  - `GET /locations` — fixed storage locations and safety rules.
+  - `GET /equipment` — public/member-sanitized catalogue (hides `unitValue` and internal checkout logs for non-admins; returns admin counts for authorized admins).
+  - `POST /equipment/:id/request` — member checkout request (requires `expectedReturnDate` and safety acknowledgement when tagged; does not mutate stock).
+  - `POST /checkouts/:checkoutId/approve|reject|issue` — Inventory Manager checkout queue actions (transactional stock deduction on `issue`).
+  - `PUT /equipment/:id/return` — Inventory Manager return with mandatory `returnCondition` (restores stock or flags `damaged`/`needs_repair`).
+  - `POST /checkouts/:checkoutId/extension`, `extension/review`, `damage-loss`, `remind`, `POST /checkouts/send-overdue-reminders` (3-day overdue reminder with deduplication).
+  - `GET /damaged-lost`, `PATCH /checkouts/:checkoutId/recovery`, `GET|POST /audits`, `GET /decommission-requests`, `POST /equipment/:id/decommission-request`, `POST /decommission-requests/:id/approve|reject`.
+- **Project Inventory & Component Requests (`/api/inventory`)**
+  - `GET /transfers`, `POST /projects/:projectId/components/:componentId/return-to-lab`.
+- **Reimbursements (`/api/reimbursements`)**
+  - `GET /my`, `POST /`, `PUT /:id`, `DELETE /:id`, `POST /:id/resubmit` (member self-service, owner-scoped).
+  - `GET /` (Finance Manager sees all; area managers see their area), `POST /:id/approve`, `POST /:id/reject`, `POST /:id/mark-paid`, `POST /:id/ledger-post` (`501` placeholder).
+
+## Workflows & Integrity Rules
+
+- **Stock & Approval Transactions**: Stock deductions, returns, project transfers, and dual-decommission updates execute inside MongoDB transactions where supported (with safe fallback for standalone MongoDB instances).
+- **Reimbursement Rules**:
+  - `<= ₹2,000`: Finance Manager approval only.
+  - `> ₹2,000`: Area Manager approval first, then Finance Manager.
+  - Self-approval is rejected (`403`); missing bill URL prevents submission/approval; only Finance Manager can mark `paid` with `paidDate` and `paymentReference`.
+
+## Migration Instructions
+
+Run the idempotent database migration script to backfill `condition`, `safetyTag`, `unitValue`, normalized storage locations, and sync indexes without altering historical records:
+
+```bash
+node scripts/migrate.js
+```
+
+## Environment Variables & Setup
+
+Copy `env.example` to `.env` and configure `PORT`, `MONGODB_URI`, `JWT_SECRET`, `EMAIL_*` / SMTP settings, and `FRONTEND_URL` / `ADMIN_URL`.
+
+## Testing & Startup Commands
 
 ```bash
 # Install dependencies
 npm install
 
-# Set up environment variables
-cp env.example .env
-# Edit .env with your configuration
-
-# Run in development
+# Run development server
 npm run dev
 
-# Build for production
-npm run build
+# Run ESLint
+npm run lint
+
+# Run unit tests
+npm run test:unit
+
+# Run integration smoke tests
+npm run test:smoke
 
 # Start production server
 npm start
 ```
-
-## 📋 Prerequisites
-
-- Node.js >= 18.0.0
-- MongoDB database
-- Redis (optional, disabled by default)
-
-## 🔧 Environment Variables
-
-Create a `.env` file based on `env.example`:
-
-```env
-# Server Configuration
-PORT=3001
-NODE_ENV=development
-
-# MongoDB Connection
-MONGODB_URI=your_mongodb_connection_string
-
-# JWT Configuration
-JWT_SECRET=your_jwt_secret_key
-JWT_EXPIRES_IN=7d
-
-# Email Configuration (optional)
-SMTP_HOST=smtp.gmail.com
-SMTP_PORT=587
-SMTP_USER=your_email@gmail.com
-SMTP_PASS=your_app_password
-
-# Redis Configuration (optional)
-REDIS_ENABLED=false
-REDIS_URL=redis://localhost:6379
-```
-
-## 🏗️ Project Structure
-
-```
-src/
-├── config/          # Configuration files
-├── middleware/      # Express middleware
-├── models/          # Mongoose models
-├── routes/          # API route handlers
-├── services/        # Business logic services
-├── utils/           # Utility functions
-└── server.js        # Main server file
-```
-
-## 📚 API Endpoints
-
-### Public APIs
-- `GET /api/public/metrics` - Homepage metrics
-- `GET /api/public/people` - List all people
-- `GET /api/public/leadership-team` - Leadership team members
-- `GET /api/public/team-directory` - Basic team members
-- `GET /api/public/mentors` - All mentors
-- `GET /api/public/researchers` - All researchers
-- `GET /api/public/news` - Published news
-- `GET /api/public/events` - Upcoming events
-- `GET /api/public/projects` - Research projects
-- `GET /api/public/research-areas` - Research areas
-
-### Authentication Required
-- `POST /api/auth/login` - User login
-- `POST /api/auth/register` - User registration
-- `GET /api/auth/profile` - User profile
-
-### Admin Only
-- `POST /api/news` - Create news
-- `PUT /api/news/:id` - Update news
-- `DELETE /api/news/:id` - Delete news
-- `POST /api/attendance` - Mark attendance for team members (admin only)
-- `GET /api/attendance` - List attendance with filters (admin only)
-- `GET /api/attendance/mine` - Authenticated user attendance history
-
-## 🧪 Testing
-
-```bash
-# Run all tests
-npm test
-
-# Run tests in watch mode
-npm run test:watch
-
-# Run with coverage
-npm run test:coverage
-```
-
-## 🗄️ Database
-
-### Seeding Data
-```bash
-# Seed the database with sample data
-npm run db:seed
-
-# Reset database
-npm run db:reset
-```
-
-### Models
-- **User** - Team members, mentors, researchers
-- **Attendance** - Daily attendance records for team members
-- **News** - News articles with application forms
-- **Event** - Workshops, seminars, competitions
-- **Project** - Research projects
-- **ResearchArea** - Research focus areas
-- **NewsApplication** - Applications for news items
-
-## 🚀 Deployment
-
-### Vercel
-This project is configured for Vercel deployment with:
-- `vercel.json` - Deployment configuration
-- `public/` directory - Static files
-- Build process optimized for Vercel
-
-### Manual Deployment
-```bash
-npm run build
-# Deploy dist/ folder to your server
-```
-
-## 🔒 Security Features
-
-- JWT authentication
-- Role-based access control
-- Input validation with express-validator
-- XSS protection
-- CORS configuration
-- Rate limiting
-- Helmet security headers
-
-## 📊 Monitoring
-
-- Winston logging
-- Request/response logging
-- Error tracking
-- Health check endpoint
-
-## 🤝 Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Add tests if applicable
-5. Submit a pull request
-
-## 📄 License
-
-MIT License - see LICENSE file for details
-
-## 🆘 Support
-
-For support and questions:
-- Create an issue in the repository
-- Contact the development team
-- Check the API documentation at `/` (when deployed)
-
----
-
-**Built with ❤️ by the NewtonBotics Team**

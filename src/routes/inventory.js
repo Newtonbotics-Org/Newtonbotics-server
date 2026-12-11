@@ -3,9 +3,22 @@ const mongoose = require('mongoose');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
 const { optionalAuth, verifyToken, requireTeamMember, requireAdminPageAccess } = require('../middleware/auth');
-const { sendInventoryCheckoutEmail } = require('../services/emailService');
+const { sendInventoryCheckoutEmail, sendOverdueCheckoutReminderEmail, sendDamageLossNotificationEmail } = require('../services/emailService');
 const Equipment = require('../models/Equipment');
 const EquipmentCategory = require('../models/EquipmentCategory');
+const InventoryAudit = require('../models/InventoryAudit');
+const DecommissionRequest = require('../models/DecommissionRequest');
+const NotificationService = require('../services/notificationService');
+const {
+  STORAGE_LOCATIONS,
+  SAFETY_TAG_RULES,
+  normalizeStorageLocation,
+} = require('../config/inventoryLocations');
+const {
+  hasFullAdminAccess,
+  hasAdminPagePermission,
+  hasSubrole,
+} = require('../config/adminPermissions');
 const {
   asyncHandler,
   validationErrorHandler,
@@ -37,7 +50,8 @@ async function syncEquipmentStatus(equipmentDoc, session) {
 
 const equipmentFields = [
   'name', 'description', 'categoryId', 'modelNumber', 'serialNumber', 'manufacturer',
-  'purchaseDate', 'purchasePrice', 'currentQuantity', 'minQuantity', 'maxQuantity',
+  'purchaseDate', 'purchasePrice', 'unitValue', 'condition', 'safetyTag', 'safetyTags',
+  'currentQuantity', 'minQuantity', 'maxQuantity',
   'location', 'status', 'imageUrl', 'specifications', 'maintenanceSchedule',
   'lastMaintenanceDate', 'nextMaintenanceDate',
 ];
@@ -51,6 +65,11 @@ const equipmentOptionalValidators = [
   body('manufacturer').optional({ nullable: true }).isString().trim().isLength({ max: 100 }),
   body('purchaseDate').optional({ nullable: true }).isISO8601().toDate(),
   body('purchasePrice').optional({ nullable: true }).isFloat({ min: 0 }).toFloat(),
+  body('unitValue').optional({ nullable: true }).isFloat({ min: 0 }).toFloat(),
+  body('condition').optional().isIn(['new', 'good', 'needs_repair', 'damaged', 'decommissioned']),
+  body('safetyTag').optional().isIn(['none', 'lithium', 'high_voltage', 'chemical']),
+  body('safetyTags').optional().isArray({ max: 5 }),
+  body('safetyTags.*').optional().isIn(['lithium', 'high_voltage', 'chemical']),
   body('currentQuantity').optional().isInt({ min: 0 }).toInt(),
   body('minQuantity').optional().isInt({ min: 0 }).toInt(),
   body('maxQuantity').optional({ nullable: true }).isInt({ min: 0 }).toInt(),
@@ -62,6 +81,41 @@ const equipmentOptionalValidators = [
   body('lastMaintenanceDate').optional({ nullable: true }).isISO8601().toDate(),
   body('nextMaintenanceDate').optional({ nullable: true }).isISO8601().toDate(),
 ];
+
+function normalizeEquipmentPayload(payload) {
+  const normalized = { ...payload };
+  if (normalized.unitValue !== undefined && normalized.purchasePrice === undefined) {
+    normalized.purchasePrice = normalized.unitValue;
+  } else if (normalized.purchasePrice !== undefined && normalized.unitValue === undefined) {
+    normalized.unitValue = normalized.purchasePrice;
+  }
+  if (Array.isArray(normalized.safetyTags)) {
+    normalized.safetyTags = Array.from(new Set(normalized.safetyTags.filter(Boolean)));
+    normalized.safetyTag = normalized.safetyTags[0] || 'none';
+  } else if (normalized.safetyTag !== undefined) {
+    normalized.safetyTags = normalized.safetyTag && normalized.safetyTag !== 'none' ? [normalized.safetyTag] : [];
+  }
+  if (normalized.location !== undefined) {
+    normalized.location = normalizeStorageLocation(normalized.location);
+  }
+  return normalized;
+}
+
+function canViewAdminInventory(user) {
+  return Boolean(user && (hasFullAdminAccess(user) || hasAdminPagePermission(user, 'inventory')));
+}
+
+function canEditInventory(user) {
+  return Boolean(user && (hasFullAdminAccess(user) || hasSubrole(user, 'inventory_manager')));
+}
+
+function sanitizeEquipmentForMember(doc) {
+  const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
+  delete obj.purchasePrice;
+  delete obj.unitValue;
+  delete obj.checkouts;
+  return obj;
+}
 
 function pickEquipmentFields(input) {
   return Object.fromEntries(equipmentFields
@@ -98,13 +152,26 @@ router.get('/upload-permission', verifyToken, requireAdminPageAccess('inventory'
   res.set('Cache-Control', 'no-store').json({ success: true, data: { canUpload: true } });
 });
 
+router.get('/locations', optionalAuth, (_req, res) => {
+  res.json({
+    success: true,
+    data: {
+      locations: STORAGE_LOCATIONS,
+      safetyTagRules: SAFETY_TAG_RULES,
+    },
+  });
+});
+
 // Equipment list with filters
 router.get(
   '/equipment',
   optionalAuth,
   [
     query('categoryId').optional().isMongoId(),
-    query('status').optional().isIn(['available', 'low_stock', 'out_of_stock', 'maintenance', 'retired']),
+    query('status').optional().isIn(['available', 'low_stock', 'out_of_stock', 'maintenance', 'retired', 'under_repair', 'decommissioned']),
+    query('location').optional().isString().trim().isLength({ max: 255 }),
+    query('condition').optional().isIn(['new', 'good', 'needs_repair', 'damaged', 'decommissioned']),
+    query('safetyTag').optional().isIn(['none', 'lithium', 'high_voltage', 'chemical']),
     query('q').optional().isString().trim().isLength({ max: 100 }),
     query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
     query('skip').optional().isInt({ min: 0 }).toInt(),
@@ -112,22 +179,64 @@ router.get(
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
-    const { categoryId, status, q, limit = 20, skip = 0 } = req.query;
+    const { categoryId, status, location, condition, safetyTag, q, limit = 20, skip = 0 } = req.query;
+    const isAdminViewer = canViewAdminInventory(req.user);
+
     const filter = {};
     if (categoryId) filter.categoryId = categoryId;
-    if (status) filter.status = status;
+    if (status === 'under_repair') {
+      filter.status = 'maintenance';
+    } else if (status === 'decommissioned') {
+      filter.$or = [{ status: 'retired' }, { condition: 'decommissioned' }];
+    } else if (status) {
+      filter.status = status;
+    }
+    if (location) filter.location = location;
+    if (condition) filter.condition = condition;
+    if (safetyTag && safetyTag !== 'none') {
+      filter.$or = [{ safetyTag }, { safetyTags: safetyTag }];
+    }
     if (q) filter.name = { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
-    const [items, total] = await Promise.all([
+
+    if (!isAdminViewer) {
+      filter.condition = { $ne: 'decommissioned' };
+      if (!filter.status) {
+        filter.status = { $ne: 'retired' };
+      }
+    }
+
+    const [rawItems, total] = await Promise.all([
       Equipment.find(filter).limit(limit).skip(skip).sort({ createdAt: -1 }),
       Equipment.countDocuments(filter),
     ]);
-    res.json({ success: true, data: { items, pagination: { total, limit, skip, hasMore: total > skip + items.length } } });
+
+    const items = isAdminViewer ? rawItems : rawItems.map(sanitizeEquipmentForMember);
+
+    let counts;
+    if (isAdminViewer && typeof Equipment.countDocuments === 'function') {
+      const [lowStockCount, underRepairCount, decommissionedCount] = await Promise.all([
+        Equipment.countDocuments({ status: 'low_stock' }),
+        Equipment.countDocuments({ status: 'maintenance' }),
+        Equipment.countDocuments({ $or: [{ status: 'retired' }, { condition: 'decommissioned' }] }),
+      ]);
+      counts = { lowStockCount, underRepairCount, decommissionedCount };
+    }
+
+    res.json({
+      success: true,
+      data: {
+        items,
+        ...(counts ? { counts } : {}),
+        pagination: { total, limit, skip, hasMore: total > skip + items.length },
+      },
+    });
   })
 );
 
 // Equipment get by id
 router.get(
   '/equipment/:id',
+  optionalAuth,
   [param('id').isMongoId()],
   asyncHandler(async (req, res, next) => {
     const errors = validationResult(req);
@@ -137,11 +246,15 @@ router.get(
   asyncHandler(async (req, res) => {
     const eq = await Equipment.findById(req.params.id);
     if (!eq) throw notFoundErrorHandler('Equipment');
-    res.json({ success: true, data: { item: eq } });
+    const isAdminViewer = canViewAdminInventory(req.user);
+    if (!isAdminViewer && (eq.condition === 'decommissioned' || eq.status === 'retired')) {
+      throw notFoundErrorHandler('Equipment');
+    }
+    res.json({ success: true, data: { item: isAdminViewer ? eq : sanitizeEquipmentForMember(eq) } });
   })
 );
 
-// Component management is handled through the admin dashboard.
+// Component management is handled through the admin dashboard (Inventory Manager or full admin only).
 router.post(
   '/equipment',
   verifyToken,
@@ -154,8 +267,17 @@ router.post(
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    if (!canEditInventory(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can create inventory records.');
+    }
     if (!(await EquipmentCategory.exists({ _id: req.body.categoryId }))) throw notFoundErrorHandler('Category');
-    const payload = pickEquipmentFields(req.body);
+    const payload = normalizeEquipmentPayload(pickEquipmentFields(req.body));
+    if (payload.condition === 'decommissioned' || payload.status === 'retired') {
+      return res.status(400).json({
+        success: false,
+        message: 'Decommissioning requires dual approval from Inventory Manager and Finance Manager.',
+      });
+    }
     payload.status = computeEquipmentStatus(payload.currentQuantity, payload.minQuantity, payload.status);
     const created = await Equipment.create(payload);
     res.status(201).json({ success: true, message: 'Equipment created', data: { item: created } });
@@ -170,8 +292,17 @@ router.put(
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
-    const changes = pickEquipmentFields(req.body);
+    if (!canEditInventory(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can edit inventory records.');
+    }
+    const changes = normalizeEquipmentPayload(pickEquipmentFields(req.body));
     if (!Object.keys(changes).length) return res.status(400).json({ success: false, message: 'At least one equipment field is required' });
+    if (changes.condition === 'decommissioned' || changes.status === 'retired') {
+      return res.status(400).json({
+        success: false,
+        message: 'Direct decommissioning is not allowed. Submit a dual-approval decommission request.',
+      });
+    }
     if (changes.categoryId && !(await EquipmentCategory.exists({ _id: changes.categoryId }))) throw notFoundErrorHandler('Category');
     const existing = await Equipment.findById(req.params.id).select('currentQuantity minQuantity status');
     if (!existing) throw notFoundErrorHandler('Equipment');
@@ -195,6 +326,9 @@ router.delete(
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    if (!canEditInventory(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can delete inventory records.');
+    }
     const deleted = await Equipment.findByIdAndDelete(req.params.id);
     if (!deleted) throw notFoundErrorHandler('Equipment');
     res.json({ success: true, message: 'Equipment deleted' });
@@ -205,10 +339,9 @@ const canManageOtherCheckouts = (user) => {
   if (!user) return false;
   const userPermissions = user.permissions || [];
   return (
-    user.role === 'admin' ||
-    userPermissions.includes('system:admin') ||
+    hasFullAdminAccess(user) ||
     userPermissions.includes('manage:inventory') ||
-    (Array.isArray(user.subroles) && user.subroles.includes('inventory_manager'))
+    hasSubrole(user, 'inventory_manager')
   );
 };
 
@@ -532,11 +665,17 @@ router.put(
     param('id').isMongoId().withMessage('Invalid equipment ID'),
     body('checkoutId').optional().isMongoId().withMessage('Invalid checkout ID'),
     body('returnNotes').optional().isString().isLength({ max: 1000 }),
+    body('returnCondition').optional().isIn(['new', 'good', 'needs_repair', 'damaged']),
     body('quantity').optional().custom(isPositiveInteger).toInt(), // Allow partial returns
   ],
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    // Members cannot mark their own items as returned; only Inventory Manager or full admin can process returns.
+    if (!canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can mark items as returned.');
+    }
 
     const equipment = await Equipment.findById(req.params.id);
     if (!equipment) throw notFoundErrorHandler('Equipment');
@@ -564,12 +703,6 @@ router.put(
     }
 
     const checkout = equipment.checkouts[checkoutIdx];
-
-    // Restrict returns to the checkout owner or authorized admin/inventory manager
-    const isCheckoutOwner = String(checkout.userId) === String(req.user.id);
-    if (!isCheckoutOwner && !canManageOtherCheckouts(req.user)) {
-      throw authorizationErrorHandler('Access denied. You can only return your own checkouts.');
-    }
 
     // Check if already returned or not active
     if (checkout.status === 'returned') {
@@ -599,6 +732,7 @@ router.put(
     const targetCheckoutId = checkout._id;
     const actualReturnDate = new Date();
     const returnNotes = req.body.returnNotes || checkout.returnNotes;
+    const returnCondition = req.body.returnCondition || 'good';
 
     // For urgent checkouts, only fulfilledQuantity was actually deducted from stock.
     // Never credit overdrawn units back into currentQuantity.
@@ -656,6 +790,7 @@ router.put(
                 'checkouts.$.status': 'returned',
                 'checkouts.$.actualReturnDate': actualReturnDate,
                 'checkouts.$.returnNotes': returnNotes,
+                'checkouts.$.returnCondition': returnCondition,
                 'checkouts.$.returnedBy': req.user.id,
               },
             },
@@ -686,6 +821,7 @@ router.put(
             'checkouts.$.status': 'returned',
             'checkouts.$.actualReturnDate': actualReturnDate,
             'checkouts.$.returnNotes': returnNotes,
+            'checkouts.$.returnCondition': returnCondition,
             'checkouts.$.returnedBy': req.user.id,
           },
         },
@@ -699,6 +835,16 @@ router.put(
       await syncEquipmentStatus(updatedEquipment);
     }
 
+    if ((returnCondition === 'damaged' || returnCondition === 'needs_repair') && typeof Equipment.updateOne === 'function') {
+      const conditionUpdate = { condition: returnCondition };
+      if (returnCondition === 'needs_repair') {
+        conditionUpdate.status = 'maintenance';
+      }
+      await Equipment.updateOne({ _id: req.params.id }, { $set: conditionUpdate });
+      updatedEquipment.condition = returnCondition;
+      if (conditionUpdate.status) updatedEquipment.status = conditionUpdate.status;
+    }
+
     res.json({
       success: true,
       message: 'Equipment returned successfully',
@@ -707,6 +853,7 @@ router.put(
           id: targetCheckoutId,
           returnedQuantity: returnQuantity,
           actualReturnDate,
+          returnCondition,
           status: 'returned',
         },
         equipment: {
@@ -822,7 +969,7 @@ router.get(
     query('equipmentId').optional().isString(),
     query('userId').optional().isString(),
     query('projectId').optional().isString(),
-    query('status').optional().isIn(['checked_out', 'returned', 'overdue', 'lost', 'project_use']),
+    query('status').optional().isIn(['requested', 'approved', 'rejected', 'checked_out', 'returned', 'overdue', 'lost', 'project_use']),
     query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
     query('skip').optional().isInt({ min: 0 }).toInt(),
   ],
@@ -831,7 +978,12 @@ router.get(
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
 
     const { equipmentId, userId, projectId, status, limit = 20, skip = 0 } = req.query;
-    const data = await queryCheckouts({ equipmentId, userId, projectId, status, limit, skip });
+    const canManageAll = canManageOtherCheckouts(req.user);
+    if (!canManageAll && userId && String(userId) !== String(req.user.id)) {
+      throw authorizationErrorHandler('Access denied. You can only view your own checkouts.');
+    }
+    const effectiveUserId = canManageAll ? userId : req.user.id;
+    const data = await queryCheckouts({ equipmentId, userId: effectiveUserId, projectId, status, limit, skip });
 
     res.json({
       success: true,
@@ -846,7 +998,7 @@ router.get(
   verifyToken,
   requireTeamMember,
   [
-    query('status').optional().isIn(['checked_out', 'returned', 'overdue', 'lost', 'project_use']),
+    query('status').optional().isIn(['requested', 'approved', 'rejected', 'checked_out', 'returned', 'overdue', 'lost', 'project_use']),
     query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
     query('skip').optional().isInt({ min: 0 }).toInt(),
   ],
@@ -948,6 +1100,878 @@ router.get(
   })
 );
 
+// POST /api/inventory/equipment/:id/request - Member requests an item (creates pending request, does NOT change stock)
+router.post(
+  '/equipment/:id/request',
+  verifyToken,
+  requireTeamMember,
+  [
+    param('id').isMongoId().withMessage('Invalid equipment ID'),
+    body('quantity').custom(isPositiveInteger).toInt(),
+    body('expectedReturnDate').isISO8601().toDate().withMessage('Expected return date is required'),
+    body('projectId').optional({ nullable: true, checkFalsy: true }).isMongoId(),
+    body('reason').isString().trim().isLength({ min: 3, max: 1000 }).withMessage('Reason is required'),
+    body('safetyAcknowledged').optional().isBoolean().toBoolean(),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    const equipment = await Equipment.findById(req.params.id);
+    if (!equipment) throw notFoundErrorHandler('Equipment');
+    if (equipment.condition === 'decommissioned' || equipment.status === 'retired') {
+      return res.status(400).json({ success: false, message: 'Decommissioned equipment cannot be requested' });
+    }
+
+    const expectedReturnDate = new Date(req.body.expectedReturnDate);
+    if (Number.isNaN(expectedReturnDate.getTime()) || expectedReturnDate <= new Date()) {
+      return res.status(400).json({ success: false, message: 'Expected return date must be in the future' });
+    }
+
+    const activeSafetyTags = Array.isArray(equipment.safetyTags) && equipment.safetyTags.length
+      ? equipment.safetyTags
+      : equipment.safetyTag && equipment.safetyTag !== 'none'
+        ? [equipment.safetyTag]
+        : [];
+    if (activeSafetyTags.length > 0 && req.body.safetyAcknowledged !== true) {
+      return res.status(400).json({
+        success: false,
+        message: 'Safety rules acknowledgement is required for safety-tagged equipment',
+        data: { safetyTags: activeSafetyTags },
+      });
+    }
+
+    const User = require('../models/User');
+    const requester = await User.findById(req.user.id).select('firstName lastName email');
+    if (!requester) throw notFoundErrorHandler('User');
+
+    let projectName = null;
+    if (req.body.projectId) {
+      const Project = require('../models/Project');
+      const project = await Project.findById(req.body.projectId).select('title');
+      if (!project) throw notFoundErrorHandler('Project');
+      projectName = project.title;
+    }
+
+    const checkoutId = new mongoose.Types.ObjectId();
+    const requestEntry = {
+      _id: checkoutId,
+      userId: req.user.id,
+      quantity: Number(req.body.quantity),
+      checkoutDate: new Date(),
+      expectedReturnDate,
+      checkoutNotes: req.body.reason,
+      status: 'requested',
+      projectId: req.body.projectId || undefined,
+      projectName,
+      userNameSnapshot: `${requester.firstName || ''} ${requester.lastName || ''}`.trim() || requester.email,
+      safetyAcknowledged: activeSafetyTags.length > 0 ? true : Boolean(req.body.safetyAcknowledged),
+      safetyAcknowledgedAt: activeSafetyTags.length > 0 ? new Date() : undefined,
+    };
+
+    const updatedEquipment = await Equipment.findByIdAndUpdate(
+      req.params.id,
+      { $push: { checkouts: requestEntry } },
+      { new: true, runValidators: true }
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'Checkout request submitted for Inventory Manager approval',
+      data: {
+        checkout: { ...requestEntry, id: checkoutId },
+        equipment: {
+          id: updatedEquipment._id,
+          name: updatedEquipment.name,
+          currentQuantity: updatedEquipment.currentQuantity,
+        },
+      },
+    });
+  })
+);
+
+// POST /api/inventory/checkouts/:checkoutId/approve - Inventory Manager / full admin approves pending request
+router.post(
+  '/checkouts/:checkoutId/approve',
+  verifyToken,
+  requireTeamMember,
+  [param('checkoutId').isMongoId()],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    if (!canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can approve checkout requests.');
+    }
+
+    const checkoutObjectId = toObjectId(req.params.checkoutId);
+    const updated = await Equipment.findOneAndUpdate(
+      { checkouts: { $elemMatch: { _id: checkoutObjectId, status: 'requested' } } },
+      {
+        $set: {
+          'checkouts.$.status': 'approved',
+          'checkouts.$.approvedBy': req.user.id,
+          'checkouts.$.approvedAt': new Date(),
+        },
+      },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'Pending checkout request not found' });
+    }
+    const checkout = (updated.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+    res.json({ success: true, message: 'Checkout request approved', data: { checkout } });
+  })
+);
+
+// POST /api/inventory/checkouts/:checkoutId/reject - Inventory Manager / full admin rejects pending request
+router.post(
+  '/checkouts/:checkoutId/reject',
+  verifyToken,
+  requireTeamMember,
+  [
+    param('checkoutId').isMongoId(),
+    body('reason').optional().isString().trim().isLength({ max: 500 }),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    if (!canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can reject checkout requests.');
+    }
+
+    const checkoutObjectId = toObjectId(req.params.checkoutId);
+    const updated = await Equipment.findOneAndUpdate(
+      { checkouts: { $elemMatch: { _id: checkoutObjectId, status: 'requested' } } },
+      {
+        $set: {
+          'checkouts.$.status': 'rejected',
+          'checkouts.$.rejectedBy': req.user.id,
+          'checkouts.$.rejectedAt': new Date(),
+          'checkouts.$.rejectionReason': req.body.reason || 'Rejected by Inventory Manager',
+        },
+      },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'Pending checkout request not found' });
+    }
+    const checkout = (updated.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+    res.json({ success: true, message: 'Checkout request rejected', data: { checkout } });
+  })
+);
+
+// POST /api/inventory/checkouts/:checkoutId/issue - Issue approved checkout & decrement stock atomically
+router.post(
+  '/checkouts/:checkoutId/issue',
+  verifyToken,
+  requireTeamMember,
+  [
+    param('checkoutId').isMongoId(),
+    body('expectedReturnDate').optional().isISO8601().toDate(),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    if (!canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can issue equipment.');
+    }
+
+    const checkoutObjectId = toObjectId(req.params.checkoutId);
+    const equipment = await Equipment.findOne({ 'checkouts._id': checkoutObjectId });
+    if (!equipment) throw notFoundErrorHandler('Checkout');
+    const checkout = (equipment.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+    if (!checkout) throw notFoundErrorHandler('Checkout');
+    if (checkout.status !== 'approved') {
+      return res.status(400).json({ success: false, message: 'Checkout must be approved before issuing' });
+    }
+
+    const effectiveDueDate = req.body.expectedReturnDate || checkout.expectedReturnDate;
+    if (!effectiveDueDate) {
+      return res.status(400).json({ success: false, message: 'Expected return date is mandatory when issuing equipment' });
+    }
+
+    const issuedStatus = 'checked_out';
+    const updatedEquipment = await Equipment.findOneAndUpdate(
+      {
+        _id: equipment._id,
+        currentQuantity: { $gte: checkout.quantity },
+        checkouts: { $elemMatch: { _id: checkoutObjectId, status: 'approved' } },
+      },
+      {
+        $inc: { currentQuantity: -checkout.quantity },
+        $set: {
+          'checkouts.$.status': issuedStatus,
+          'checkouts.$.checkoutDate': new Date(),
+          'checkouts.$.expectedReturnDate': effectiveDueDate,
+          'checkouts.$.checkedOutBy': req.user.id,
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!updatedEquipment) {
+      return res.status(400).json({
+        success: false,
+        message: 'Insufficient stock or checkout already processed',
+        data: { available: equipment.currentQuantity, requested: checkout.quantity },
+      });
+    }
+
+    await syncEquipmentStatus(updatedEquipment);
+    const issuedCheckout = (updatedEquipment.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+
+    res.json({
+      success: true,
+      message: 'Equipment issued successfully',
+      data: {
+        checkout: issuedCheckout,
+        equipment: {
+          id: updatedEquipment._id,
+          name: updatedEquipment.name,
+          currentQuantity: updatedEquipment.currentQuantity,
+        },
+      },
+    });
+  })
+);
+
+// POST /api/inventory/checkouts/:checkoutId/extension - Member requests due-date extension
+router.post(
+  '/checkouts/:checkoutId/extension',
+  verifyToken,
+  requireTeamMember,
+  [
+    param('checkoutId').isMongoId(),
+    body('requestedDueDate').isISO8601().toDate(),
+    body('reason').isString().trim().isLength({ min: 3, max: 500 }),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    const checkoutObjectId = toObjectId(req.params.checkoutId);
+    const equipment = await Equipment.findOne({ 'checkouts._id': checkoutObjectId });
+    if (!equipment) throw notFoundErrorHandler('Checkout');
+    const checkout = (equipment.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+    if (!checkout) throw notFoundErrorHandler('Checkout');
+
+    if (String(checkout.userId) !== String(req.user.id) && !canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. You can only request extensions for your own checkouts.');
+    }
+    if (!['checked_out', 'overdue', 'project_use'].includes(checkout.status)) {
+      return res.status(400).json({ success: false, message: 'Extension can only be requested for active checkouts' });
+    }
+
+    const requestedDueDate = new Date(req.body.requestedDueDate);
+    if (checkout.expectedReturnDate && requestedDueDate <= new Date(checkout.expectedReturnDate)) {
+      return res.status(400).json({ success: false, message: 'Requested due date must be after the current due date' });
+    }
+
+    const updated = await Equipment.findOneAndUpdate(
+      { 'checkouts._id': checkoutObjectId },
+      {
+        $set: {
+          'checkouts.$.extensionRequest': {
+            requestedDueDate,
+            reason: req.body.reason,
+            status: 'pending',
+            requestedAt: new Date(),
+          },
+        },
+      },
+      { new: true }
+    );
+    const updatedCheckout = (updated.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+    res.json({ success: true, message: 'Extension request submitted', data: { checkout: updatedCheckout } });
+  })
+);
+
+// POST /api/inventory/checkouts/:checkoutId/extension/review - Inventory Manager approves/rejects extension
+router.post(
+  '/checkouts/:checkoutId/extension/review',
+  verifyToken,
+  requireTeamMember,
+  [
+    param('checkoutId').isMongoId(),
+    body('decision').isIn(['approved', 'rejected']),
+    body('reviewNotes').optional().isString().trim().isLength({ max: 500 }),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    if (!canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can review extension requests.');
+    }
+
+    const checkoutObjectId = toObjectId(req.params.checkoutId);
+    const equipment = await Equipment.findOne({ 'checkouts._id': checkoutObjectId });
+    if (!equipment) throw notFoundErrorHandler('Checkout');
+    const checkout = (equipment.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+    if (!checkout || checkout.extensionRequest?.status !== 'pending') {
+      return res.status(400).json({ success: false, message: 'No pending extension request found' });
+    }
+
+    const setFields = {
+      'checkouts.$.extensionRequest.status': req.body.decision,
+      'checkouts.$.extensionRequest.reviewedBy': req.user.id,
+      'checkouts.$.extensionRequest.reviewedAt': new Date(),
+      'checkouts.$.extensionRequest.reviewNotes': req.body.reviewNotes || '',
+    };
+    if (req.body.decision === 'approved' && checkout.extensionRequest?.requestedDueDate) {
+      setFields['checkouts.$.expectedReturnDate'] = checkout.extensionRequest.requestedDueDate;
+      if (checkout.status === 'overdue' && new Date(checkout.extensionRequest.requestedDueDate) > new Date()) {
+        setFields['checkouts.$.status'] = 'checked_out';
+      }
+    }
+
+    const updated = await Equipment.findOneAndUpdate(
+      { 'checkouts._id': checkoutObjectId },
+      { $set: setFields },
+      { new: true }
+    );
+    const updatedCheckout = (updated.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+    res.json({ success: true, message: `Extension ${req.body.decision}`, data: { checkout: updatedCheckout } });
+  })
+);
+
+// POST /api/inventory/checkouts/:checkoutId/damage-loss - Report damaged or lost item & notify Inventory Manager same day
+router.post(
+  '/checkouts/:checkoutId/damage-loss',
+  verifyToken,
+  requireTeamMember,
+  [
+    param('checkoutId').isMongoId(),
+    body('type').isIn(['damaged', 'lost']),
+    body('reason').isString().trim().isLength({ min: 3, max: 1000 }),
+    body('incidentDate').isISO8601().toDate(),
+    body('recoveryAction').optional().isString().trim().isLength({ max: 500 }),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    const checkoutObjectId = toObjectId(req.params.checkoutId);
+    const equipment = await Equipment.findOne({ 'checkouts._id': checkoutObjectId });
+    if (!equipment) throw notFoundErrorHandler('Checkout');
+    const checkout = (equipment.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+    if (!checkout) throw notFoundErrorHandler('Checkout');
+
+    if (String(checkout.userId) !== String(req.user.id) && !canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. You can only report damage or loss for your own checkouts.');
+    }
+
+    const reportType = req.body.type;
+    const incidentDate = new Date(req.body.incidentDate);
+    const reportPayload = {
+      type: reportType,
+      reason: req.body.reason,
+      incidentDate,
+      reportedAt: new Date(),
+      recoveryAction: req.body.recoveryAction || 'Pending review',
+      reportedBy: req.user.id,
+    };
+
+    const setFields = { 'checkouts.$.damageLossReport': reportPayload };
+    if (reportType === 'lost') {
+      setFields['checkouts.$.status'] = 'lost';
+    } else if (reportType === 'damaged') {
+      setFields.condition = 'damaged';
+    }
+
+    const updated = await Equipment.findOneAndUpdate(
+      { 'checkouts._id': checkoutObjectId },
+      { $set: setFields },
+      { new: true }
+    );
+
+    // Same-day notification to Inventory Managers
+    try {
+      const User = require('../models/User');
+      const managers = await User.find({
+        role: 'team_member',
+        subroles: { $in: ['inventory_manager', 'inventory_management'] },
+        isActive: true,
+      }).select('_id email');
+      const managerIds = managers.map((m) => m._id);
+      const managerEmails = managers.map((m) => m.email).filter(Boolean);
+      const memberName = checkout.userNameSnapshot || req.user.email || 'Member';
+
+      if (managerIds.length > 0) {
+        await Promise.all(
+          managerIds.map((uid) =>
+            NotificationService.createAndSendNotification({
+              userId: uid,
+              title: `${reportType === 'lost' ? 'Lost' : 'Damaged'} Item Report: ${equipment.name}`,
+              message: `${memberName} reported ${equipment.name} as ${reportType}: ${req.body.reason}`,
+              type: 'inventory_alert',
+              priority: 'high',
+              category: 'warning',
+              relatedEntity: { type: 'inventory', id: equipment._id, title: equipment.name },
+            })
+          )
+        );
+      }
+      if (managerEmails.length > 0) {
+        await sendDamageLossNotificationEmail({
+          toEmails: managerEmails,
+          equipmentName: equipment.name,
+          reportType,
+          memberName,
+          reason: req.body.reason,
+          incidentDate,
+        });
+      }
+    } catch (notifyErr) {
+      logger.warn('Failed to notify Inventory Manager of damage/loss report', { error: notifyErr.message });
+    }
+
+    const updatedCheckout = (updated.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+    res.json({ success: true, message: 'Damage/loss report recorded and Inventory Manager notified', data: { checkout: updatedCheckout } });
+  })
+);
+
+// PATCH /api/inventory/checkouts/:checkoutId/recovery - Inventory Manager updates recovery action
+router.patch(
+  '/checkouts/:checkoutId/recovery',
+  verifyToken,
+  requireTeamMember,
+  [param('checkoutId').isMongoId(), body('recoveryAction').isString().trim().isLength({ min: 2, max: 500 })],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    if (!canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can update recovery actions.');
+    }
+    const checkoutObjectId = toObjectId(req.params.checkoutId);
+    const updated = await Equipment.findOneAndUpdate(
+      { 'checkouts._id': checkoutObjectId },
+      { $set: { 'checkouts.$.damageLossReport.recoveryAction': req.body.recoveryAction } },
+      { new: true }
+    );
+    if (!updated) throw notFoundErrorHandler('Checkout');
+    const checkout = (updated.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+    res.json({ success: true, message: 'Recovery action updated', data: { checkout } });
+  })
+);
+
+// GET /api/inventory/damaged-lost - Admin / Inventory Manager damaged & lost log
+router.get(
+  '/damaged-lost',
+  verifyToken,
+  requireAdminPageAccess('inventory'),
+  asyncHandler(async (_req, res) => {
+    const equipmentDocs = await Equipment.find({
+      $or: [
+        { 'checkouts.damageLossReport.type': { $in: ['damaged', 'lost'] } },
+        { 'checkouts.status': 'lost' },
+        { 'checkouts.returnCondition': 'damaged' },
+      ],
+    }).select('name location checkouts');
+
+    const records = [];
+    for (const eq of equipmentDocs) {
+      for (const c of eq.checkouts || []) {
+        const hasReport = Boolean(c.damageLossReport?.type);
+        if (hasReport || c.status === 'lost' || c.returnCondition === 'damaged') {
+          records.push({
+            checkoutId: c._id,
+            equipmentId: eq._id,
+            itemName: eq.name,
+            location: eq.location,
+            memberId: c.userId,
+            memberName: c.userNameSnapshot || 'Unknown',
+            type: c.damageLossReport?.type || (c.status === 'lost' ? 'lost' : 'damaged'),
+            date: c.damageLossReport?.incidentDate || c.actualReturnDate || c.checkoutDate,
+            cause: c.damageLossReport?.reason || c.returnNotes || 'Reported on return',
+            recoveryAction: c.damageLossReport?.recoveryAction || 'Pending review',
+          });
+        }
+      }
+    }
+    records.sort((a, b) => new Date(b.date) - new Date(a.date));
+    res.json({ success: true, data: { items: records } });
+  })
+);
+
+// GET /api/inventory/checkouts/overdue - Admin overdue view with daysLate
+router.get(
+  '/checkouts/overdue',
+  verifyToken,
+  requireAdminPageAccess('inventory'),
+  asyncHandler(async (_req, res) => {
+    const now = new Date();
+    const docs = await Equipment.find({
+      checkouts: {
+        $elemMatch: {
+          status: { $in: ['checked_out', 'overdue', 'project_use'] },
+          expectedReturnDate: { $lt: now },
+        },
+      },
+    }).select('name checkouts');
+
+    const items = [];
+    for (const eq of docs) {
+      for (const c of eq.checkouts || []) {
+        if (['checked_out', 'overdue', 'project_use'].includes(c.status) && c.expectedReturnDate && new Date(c.expectedReturnDate) < now) {
+          const daysLate = Math.max(1, Math.floor((now.getTime() - new Date(c.expectedReturnDate).getTime()) / (24 * 60 * 60 * 1000)));
+          items.push({
+            checkoutId: c._id,
+            equipmentId: eq._id,
+            equipmentName: eq.name,
+            userId: c.userId,
+            userName: c.userNameSnapshot,
+            quantity: c.quantity,
+            checkoutDate: c.checkoutDate,
+            expectedReturnDate: c.expectedReturnDate,
+            status: c.status,
+            daysLate,
+            overdueReminderSentAt: c.overdueReminderSentAt || null,
+            overdueReminderCount: c.overdueReminderCount || 0,
+          });
+        }
+      }
+    }
+    items.sort((a, b) => b.daysLate - a.daysLate);
+    res.json({ success: true, data: { items } });
+  })
+);
+
+// POST /api/inventory/checkouts/:checkoutId/remind - One-click overdue reminder (deduplicated within 24h)
+router.post(
+  '/checkouts/:checkoutId/remind',
+  verifyToken,
+  requireAdminPageAccess('inventory'),
+  [param('checkoutId').isMongoId()],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    if (!canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can send overdue reminders.');
+    }
+
+    const checkoutObjectId = toObjectId(req.params.checkoutId);
+    const equipment = await Equipment.findOne({ 'checkouts._id': checkoutObjectId });
+    if (!equipment) throw notFoundErrorHandler('Checkout');
+    const checkout = (equipment.checkouts || []).find((c) => String(c._id) === String(checkoutObjectId));
+    if (!checkout) throw notFoundErrorHandler('Checkout');
+
+    const now = new Date();
+    if (checkout.overdueReminderSentAt && now.getTime() - new Date(checkout.overdueReminderSentAt).getTime() < 24 * 60 * 60 * 1000) {
+      return res.json({
+        success: true,
+        message: 'Reminder already sent within the last 24 hours',
+        data: { skipped: true, overdueReminderSentAt: checkout.overdueReminderSentAt },
+      });
+    }
+
+    const User = require('../models/User');
+    const member = await User.findById(checkout.userId).select('email firstName lastName');
+    const daysLate = checkout.expectedReturnDate
+      ? Math.max(1, Math.floor((now.getTime() - new Date(checkout.expectedReturnDate).getTime()) / (24 * 60 * 60 * 1000)))
+      : 1;
+
+    await sendOverdueCheckoutReminderEmail({
+      userEmail: member?.email,
+      userName: checkout.userNameSnapshot || `${member?.firstName || ''} ${member?.lastName || ''}`.trim(),
+      equipmentName: equipment.name,
+      quantity: checkout.quantity,
+      expectedReturnDate: checkout.expectedReturnDate,
+      daysLate,
+    });
+
+    await Equipment.updateOne(
+      { 'checkouts._id': checkoutObjectId },
+      {
+        $set: { 'checkouts.$.overdueReminderSentAt': now, 'checkouts.$.status': 'overdue' },
+        $inc: { 'checkouts.$.overdueReminderCount': 1 },
+      }
+    );
+
+    res.json({ success: true, message: 'Overdue reminder sent', data: { skipped: false, overdueReminderSentAt: now } });
+  })
+);
+
+// POST /api/inventory/checkouts/send-overdue-reminders - Automated 3-day overdue reminder sweep (deduplicated)
+router.post(
+  '/checkouts/send-overdue-reminders',
+  verifyToken,
+  requireAdminPageAccess('inventory'),
+  asyncHandler(async (req, res) => {
+    if (!canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied.');
+    }
+    const now = new Date();
+    const threeDaysAgo = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000);
+    const docs = await Equipment.find({
+      checkouts: {
+        $elemMatch: {
+          status: { $in: ['checked_out', 'overdue', 'project_use'] },
+          expectedReturnDate: { $lte: threeDaysAgo },
+          overdueReminderSentAt: { $exists: false },
+        },
+      },
+    });
+
+    const User = require('../models/User');
+    let sentCount = 0;
+    for (const eq of docs) {
+      for (const c of eq.checkouts || []) {
+        if (
+          ['checked_out', 'overdue', 'project_use'].includes(c.status) &&
+          c.expectedReturnDate &&
+          new Date(c.expectedReturnDate) <= threeDaysAgo &&
+          !c.overdueReminderSentAt
+        ) {
+          const member = await User.findById(c.userId).select('email firstName lastName');
+          const daysLate = Math.max(3, Math.floor((now.getTime() - new Date(c.expectedReturnDate).getTime()) / (24 * 60 * 60 * 1000)));
+          await sendOverdueCheckoutReminderEmail({
+            userEmail: member?.email,
+            userName: c.userNameSnapshot || `${member?.firstName || ''} ${member?.lastName || ''}`.trim(),
+            equipmentName: eq.name,
+            quantity: c.quantity,
+            expectedReturnDate: c.expectedReturnDate,
+            daysLate,
+          });
+          await Equipment.updateOne(
+            { 'checkouts._id': c._id },
+            {
+              $set: { 'checkouts.$.overdueReminderSentAt': now, 'checkouts.$.status': 'overdue' },
+              $inc: { 'checkouts.$.overdueReminderCount': 1 },
+            }
+          );
+          sentCount += 1;
+        }
+      }
+    }
+
+    res.json({ success: true, message: `Sent ${sentCount} overdue reminder(s)`, data: { sentCount } });
+  })
+);
+
+// Monthly Audits
+router.get(
+  '/audits',
+  verifyToken,
+  requireAdminPageAccess('inventory'),
+  asyncHandler(async (_req, res) => {
+    const items = await InventoryAudit.find({}).sort({ auditMonth: -1, createdAt: -1 }).limit(50);
+    res.json({ success: true, data: { items } });
+  })
+);
+
+router.post(
+  '/audits',
+  verifyToken,
+  requireAdminPageAccess('inventory'),
+  [
+    body('auditMonth').matches(/^\d{4}-\d{2}$/),
+    body('witnessName').isString().trim().isLength({ min: 2, max: 120 }),
+    body('items').isArray({ min: 1 }),
+    body('items.*.equipmentId').isMongoId(),
+    body('items.*.countedQuantity').isInt({ min: 0 }).toInt(),
+    body('notes').optional().isString().trim().isLength({ max: 2000 }),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    if (!canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can record inventory audits.');
+    }
+
+    const eqIds = req.body.items.map((i) => i.equipmentId);
+    const equipmentDocs = await Equipment.find({ _id: { $in: eqIds } }).select('name currentQuantity');
+    const eqMap = new Map(equipmentDocs.map((d) => [String(d._id), d]));
+
+    let totalExpected = 0;
+    let totalCounted = 0;
+    let totalAbsVariance = 0;
+    const auditItems = [];
+
+    for (const row of req.body.items) {
+      const eq = eqMap.get(String(row.equipmentId));
+      if (!eq) throw notFoundErrorHandler('Equipment');
+      const expected = Number(eq.currentQuantity || 0);
+      const counted = Number(row.countedQuantity || 0);
+      const variance = counted - expected;
+      const variancePercent = expected > 0
+        ? Math.round((Math.abs(variance) / expected) * 10000) / 100
+        : (counted === 0 ? 0 : 100);
+
+      totalExpected += expected;
+      totalCounted += counted;
+      totalAbsVariance += Math.abs(variance);
+      auditItems.push({
+        equipmentId: eq._id,
+        itemName: eq.name,
+        expectedQuantity: expected,
+        countedQuantity: counted,
+        variance,
+        variancePercent,
+        notes: row.notes || '',
+      });
+    }
+
+    const overallVariancePercent = totalExpected > 0
+      ? Math.round((totalAbsVariance / totalExpected) * 10000) / 100
+      : (totalCounted === 0 ? 0 : 100);
+    const withinTarget = overallVariancePercent <= 3;
+
+    const audit = await InventoryAudit.create({
+      auditMonth: req.body.auditMonth,
+      witnessName: req.body.witnessName,
+      auditedBy: req.user.id,
+      auditedByName: req.user.email || 'Admin',
+      items: auditItems,
+      totalExpected,
+      totalCounted,
+      overallVariancePercent,
+      targetVariancePercent: 3,
+      withinTarget,
+      notes: req.body.notes || '',
+    });
+
+    res.status(201).json({ success: true, message: 'Monthly audit recorded', data: { audit } });
+  })
+);
+
+// Dual-Approval Decommission Workflow (Inventory Manager + Finance Manager)
+router.get(
+  '/decommission-requests',
+  verifyToken,
+  requireAdminPageAccess('inventory'),
+  asyncHandler(async (_req, res) => {
+    const items = await DecommissionRequest.find({}).sort({ createdAt: -1 }).limit(100);
+    res.json({ success: true, data: { items } });
+  })
+);
+
+router.post(
+  '/equipment/:id/decommission-request',
+  verifyToken,
+  requireAdminPageAccess('inventory'),
+  [param('id').isMongoId(), body('reason').isString().trim().isLength({ min: 3, max: 1000 })],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    if (!canManageOtherCheckouts(req.user)) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager or full admin can initiate decommission requests.');
+    }
+
+    const equipment = await Equipment.findById(req.params.id).select('name condition status');
+    if (!equipment) throw notFoundErrorHandler('Equipment');
+    if (equipment.condition === 'decommissioned' || equipment.status === 'retired') {
+      return res.status(400).json({ success: false, message: 'Equipment is already decommissioned' });
+    }
+
+    const existingPending = await DecommissionRequest.findOne({ equipmentId: equipment._id, status: 'pending' });
+    if (existingPending) {
+      return res.status(409).json({ success: false, message: 'A pending decommission request already exists for this item' });
+    }
+
+    const isInvMgr = hasSubrole(req.user, 'inventory_manager');
+    const created = await DecommissionRequest.create({
+      equipmentId: equipment._id,
+      itemName: equipment.name,
+      reason: req.body.reason,
+      requestedBy: req.user.id,
+      requestedByName: req.user.email || 'Admin',
+      inventoryManagerApproval: isInvMgr
+        ? { approved: true, approvedBy: req.user.id, approvedByName: req.user.email || '', approvedAt: new Date(), notes: 'Initiated by Inventory Manager' }
+        : { approved: false },
+      financeManagerApproval: { approved: false },
+      status: 'pending',
+    });
+
+    res.status(201).json({ success: true, message: 'Decommission request created (requires Inventory Manager and Finance Manager approval)', data: { request: created } });
+  })
+);
+
+router.post(
+  '/decommission-requests/:id/approve',
+  verifyToken,
+  requireAdminPageAccess('inventory'),
+  [param('id').isMongoId(), body('notes').optional().isString().trim().isLength({ max: 500 })],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    const isInvMgr = hasSubrole(req.user, 'inventory_manager');
+    const isFinMgr = hasSubrole(req.user, 'finance_manager');
+    const isFullAdmin = hasFullAdminAccess(req.user);
+
+    if (!isInvMgr && !isFinMgr && !isFullAdmin) {
+      throw authorizationErrorHandler('Access denied. Only Inventory Manager, Finance Manager, or full admin can approve decommission requests.');
+    }
+
+    const decomm = await DecommissionRequest.findById(req.params.id);
+    if (!decomm) throw notFoundErrorHandler('DecommissionRequest');
+    if (decomm.status !== 'pending') {
+      return res.status(400).json({ success: false, message: 'Decommission request is already finalized' });
+    }
+
+    const slot = {
+      approved: true,
+      approvedBy: req.user.id,
+      approvedByName: req.user.email || 'Admin',
+      approvedAt: new Date(),
+      notes: req.body.notes || '',
+    };
+
+    if (isInvMgr) {
+      decomm.inventoryManagerApproval = slot;
+    } else if (isFinMgr) {
+      decomm.financeManagerApproval = slot;
+    } else if (isFullAdmin) {
+      if (!decomm.inventoryManagerApproval?.approved) {
+        decomm.inventoryManagerApproval = slot;
+      } else {
+        decomm.financeManagerApproval = slot;
+      }
+    }
+
+    const bothApproved = Boolean(decomm.inventoryManagerApproval?.approved && decomm.financeManagerApproval?.approved);
+    if (bothApproved) {
+      decomm.status = 'approved';
+      decomm.completedAt = new Date();
+      await Equipment.findByIdAndUpdate(decomm.equipmentId, {
+        $set: { condition: 'decommissioned', status: 'retired' },
+      });
+    }
+
+    await decomm.save();
+    res.json({
+      success: true,
+      message: bothApproved ? 'Decommission approved and equipment marked decommissioned' : 'Approval recorded; awaiting second manager approval',
+      data: { request: decomm },
+    });
+  })
+);
+
+router.post(
+  '/decommission-requests/:id/reject',
+  verifyToken,
+  requireAdminPageAccess('inventory'),
+  [param('id').isMongoId(), body('reason').optional().isString().trim().isLength({ max: 500 })],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+    if (!hasSubrole(req.user, 'inventory_manager') && !hasSubrole(req.user, 'finance_manager') && !hasFullAdminAccess(req.user)) {
+      throw authorizationErrorHandler('Access denied.');
+    }
+    const decomm = await DecommissionRequest.findById(req.params.id);
+    if (!decomm) throw notFoundErrorHandler('DecommissionRequest');
+    if (decomm.status !== 'pending') {
+      return res.status(400).json({ success: false, message: 'Decommission request is already finalized' });
+    }
+    decomm.status = 'rejected';
+    decomm.rejectedBy = req.user.id;
+    decomm.rejectedAt = new Date();
+    decomm.rejectionReason = req.body.reason || 'Rejected';
+    await decomm.save();
+    res.json({ success: true, message: 'Decommission request rejected', data: { request: decomm } });
+  })
+);
+
 // GET /api/inventory/checkouts/:checkoutId - Get specific checkout details (team members+)
 router.get(
   '/checkouts/:checkoutId',
@@ -972,10 +1996,7 @@ router.get(
 
     // Check if user has permission (must be the checkout user or admin/inventory manager)
     const isOwner = String(checkout.userId) === String(req.user.id);
-    const isAdmin = req.user.role === 'admin';
-    const isInventoryManager = req.user.subroles && req.user.subroles.includes('inventory_manager');
-
-    if (!isOwner && !isAdmin && !isInventoryManager) {
+    if (!isOwner && !canManageOtherCheckouts(req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Access denied. You can only view your own checkouts.',
