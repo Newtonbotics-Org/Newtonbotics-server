@@ -716,15 +716,44 @@ describe('Fabrication Orders API & Workflow', () => {
       const okRes = await request(app).post('/api/fabrication-orders').send({
         customerName: '  Victor Von Doom  ',
         customerPhone: rawPhone,
-        customerEmail: '  Victor+Doom@Rishihood.Edu.In  ',
+        customerEmail: '  Victor+Doom@Gmail.Com  ',
         serviceType: 'doom_special',
         quantity: 2,
       });
       expect(okRes.status).toBe(201);
       const savedOrder = Array.from(mockStore.values()).pop();
       expect(savedOrder.customerPhone).toBe('+919876543210');
-      expect(savedOrder.customerEmail).toBe('victor+doom@rishihood.edu.in');
+      expect(savedOrder.customerEmail).toBe('victor+doom@gmail.com');
       expect(savedOrder.customerName).toBe('Victor Von Doom');
+    }
+
+    for (const blockedEmail of [
+      'student@rishihood.edu.in',
+      'STUDENT@RISHIHOOD.EDU.IN',
+      'alice@mail.rishihood.edu.in',
+      'bob@cs.dept.Rishihood.Edu.In',
+    ]) {
+      const blockedDoomRes = await request(app).post('/api/fabrication-orders').send({
+        customerName: 'College User',
+        customerPhone: '9876543210',
+        customerEmail: blockedEmail,
+        serviceType: 'doom_special',
+        quantity: 1,
+      });
+      expect(blockedDoomRes.status).toBe(400);
+      expect(JSON.stringify(blockedDoomRes.body)).toMatch(/personal email address instead of your Rishihood college email/i);
+
+      const blocked3dRes = await request(app).post('/api/fabrication-orders').send({
+        customerName: 'College User',
+        customerPhone: '9876543210',
+        customerEmail: blockedEmail,
+        serviceType: '3d_printing',
+        modelName: 'Bracket',
+        modelUrl: 'https://example.com/bracket.stl',
+        sizingMode: 'default',
+      });
+      expect(blocked3dRes.status).toBe(400);
+      expect(JSON.stringify(blocked3dRes.body)).toMatch(/personal email address instead of your Rishihood college email/i);
     }
   });
 
@@ -734,7 +763,7 @@ describe('Fabrication Orders API & Workflow', () => {
     const createRes = await request(app).post('/api/fabrication-orders').send({
       customerName: 'Doom Test Buyer',
       customerPhone: '+91 98765 43210',
-      customerEmail: 'buyer@rishihood.edu.in',
+      customerEmail: 'buyer@gmail.com',
       serviceType: 'doom_special',
       quantity: 2,
     });
