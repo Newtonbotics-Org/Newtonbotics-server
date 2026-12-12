@@ -1038,7 +1038,11 @@ router.get(
     const equipment = await Equipment.findById(req.params.id).select('name checkouts');
     if (!equipment) throw notFoundErrorHandler('Equipment');
 
+    const canManageAll = canManageOtherCheckouts(req.user);
     let checkouts = equipment.checkouts.map(c => c.toObject());
+    if (!canManageAll) {
+      checkouts = checkouts.filter(c => String(c.userId) === String(req.user.id));
+    }
 
     // Filter by status if provided
     if (req.query.status) {
@@ -1083,8 +1087,10 @@ router.get(
     const equipment = await Equipment.findById(req.params.id).select('name checkouts');
     if (!equipment) throw notFoundErrorHandler('Equipment');
 
+    const canManageAll = canManageOtherCheckouts(req.user);
     const activeCheckouts = equipment.checkouts
       .filter(c => ['checked_out', 'overdue', 'project_use'].includes(c.status))
+      .filter(c => canManageAll || String(c.userId) === String(req.user.id))
       .map(c => c.toObject());
 
     // Sort by checkout date (newest first)

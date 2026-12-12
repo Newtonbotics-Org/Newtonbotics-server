@@ -6,6 +6,7 @@ const { getPublicImpactMetrics } = require('../services/impactMetricsService');
 const { asyncHandler } = require('../middleware/errorHandler');
 const { getConnectionStatus } = require('../config/database');
 const { getAcademicYearStatus } = require('../services/academicYearService');
+const { asSafeString } = require('../utils/querySafety');
 
 // Helper function to check database connection
 const checkDatabaseConnection = () => {
@@ -152,9 +153,12 @@ router.get(
 
     const validRoles = ['team_member', 'mentor', 'researcher'];
     const filter = { isActive: true, role: { $in: validRoles } };
-    if (role && validRoles.includes(role)) filter.role = role;
-    if (department) filter.department = department;
-    if (q) filter.$text = { $search: q };
+    const safeRole = asSafeString(role, 50);
+    const safeDepartment = asSafeString(department, 100);
+    const safeQ = asSafeString(q, 100);
+    if (safeRole && validRoles.includes(safeRole)) filter.role = safeRole;
+    if (safeDepartment) filter.department = safeDepartment;
+    if (safeQ) filter.$text = { $search: safeQ };
 
     try {
       const [users, total] = await Promise.all([

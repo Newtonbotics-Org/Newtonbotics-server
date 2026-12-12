@@ -28,6 +28,9 @@ const setupSocketIO = (server) => {
 
       const cleanToken = token.replace('Bearer ', '');
       const decoded = jwt.verify(cleanToken, process.env.JWT_SECRET);
+      if (decoded.type && decoded.type !== 'access') {
+        return next(new Error('Authentication error: Invalid token type'));
+      }
       
       socket.userId = decoded.sub;
       socket.userRole = decoded.role;
@@ -50,10 +53,29 @@ const setupSocketIO = (server) => {
     // Join user to role-based rooms
     socket.join(`role:${socket.userRole}`);
 
-    // Handle user joining specific project
-    socket.on('project:subscribe', (projectId) => {
-      socket.join(`project:${projectId}`);
-      logger.info(`User ${socket.userId} subscribed to project ${projectId}`);
+    // Handle user joining specific project (only project members/leader/mentor or admin)
+    socket.on('project:subscribe', async (projectId) => {
+      try {
+        const mongoose = require('mongoose');
+        if (!mongoose.Types.ObjectId.isValid(projectId)) return;
+        const isAdmin = String(socket.userRole || '').toLowerCase() === 'admin';
+        if (!isAdmin) {
+          const Project = require('../models/Project');
+          const allowed = await Project.exists({
+            _id: projectId,
+            $or: [
+              { teamLeaderId: socket.userId },
+              { mentorId: socket.userId },
+              { 'teamMembers.userId': socket.userId },
+            ],
+          });
+          if (!allowed) return;
+        }
+        socket.join(`project:${projectId}`);
+        logger.info(`User ${socket.userId} subscribed to project ${projectId}`);
+      } catch (err) {
+        logger.warn('Socket project:subscribe rejected:', err?.message);
+      }
     });
 
     // Handle user leaving specific project
@@ -64,12 +86,16 @@ const setupSocketIO = (server) => {
 
     // Handle workshop subscription
     socket.on('workshop:subscribe', (workshopId) => {
+      const mongoose = require('mongoose');
+      if (!mongoose.Types.ObjectId.isValid(workshopId)) return;
       socket.join(`workshop:${workshopId}`);
       logger.info(`User ${socket.userId} subscribed to workshop ${workshopId}`);
     });
 
-    // Handle inventory subscription
+    // Handle inventory subscription (lab members & admins only)
     socket.on('inventory:subscribe', () => {
+      const role = String(socket.userRole || '').toLowerCase();
+      if (!['team_member', 'mentor', 'researcher', 'admin'].includes(role)) return;
       socket.join('inventory:updates');
       logger.info(`User ${socket.userId} subscribed to inventory updates`);
     });

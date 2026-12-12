@@ -9,6 +9,7 @@ const User = require('../models/User');
 const { sendEmail } = require('../services/emailService');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
 const { pickFields } = require('../utils/pickFields');
+const { escapeRegex } = require('../utils/querySafety');
 
 const NEWS_MUTABLE_FIELDS = [
   'title',
@@ -80,7 +81,10 @@ router.get(
     if (isFeatured !== undefined) filter.isFeatured = isFeatured;
     if (showInNav !== undefined) filter['featureOptions.showInNav'] = showInNav;
     if (categoryId) filter.categoryId = categoryId;
-    if (q) filter.title = { $regex: q, $options: 'i' };
+    if (q) {
+      const safeQ = escapeRegex(q);
+      if (safeQ) filter.title = { $regex: safeQ, $options: 'i' };
+    }
     
     const [items, total] = await Promise.all([
       News.find(filter).limit(limit).skip(skip).sort({ 'featureOptions.navOrder': 1, publishedAt: -1, createdAt: -1 }),
