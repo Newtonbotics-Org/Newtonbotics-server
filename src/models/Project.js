@@ -488,6 +488,7 @@ projectSchema.pre('validate', async function(next) {
 });
 
 // Compound indexes
+projectSchema.index({ isPublic: 1, createdAt: -1 });
 projectSchema.index({ status: 1, category: 1 });
 projectSchema.index({ status: 1, startDate: 1 });
 projectSchema.index({ mentorId: 1, status: 1 });

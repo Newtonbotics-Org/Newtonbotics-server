@@ -95,6 +95,8 @@ const equipmentSchema = new mongoose.Schema(
   { timestamps: { createdAt: 'createdAt', updatedAt: 'updatedAt' } }
 );
 
+equipmentSchema.index({ createdAt: -1 });
+equipmentSchema.index({ condition: 1, status: 1, createdAt: -1 });
 equipmentSchema.index({ categoryId: 1, status: 1 });
 equipmentSchema.index({ 'checkouts._id': 1 });
 equipmentSchema.index({ 'checkouts.userId': 1, 'checkouts.status': 1 });

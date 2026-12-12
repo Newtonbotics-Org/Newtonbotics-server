@@ -205,8 +205,12 @@ router.get(
       }
     }
 
+    let equipmentQuery = Equipment.find(filter).limit(limit).skip(skip).sort({ createdAt: -1 });
+    if (typeof equipmentQuery.select === 'function') equipmentQuery = equipmentQuery.select('-checkouts');
+    if (typeof equipmentQuery.lean === 'function') equipmentQuery = equipmentQuery.lean();
+
     const [rawItems, total] = await Promise.all([
-      Equipment.find(filter).limit(limit).skip(skip).sort({ createdAt: -1 }),
+      equipmentQuery,
       Equipment.countDocuments(filter),
     ]);
 
@@ -2018,7 +2022,12 @@ router.get(
 
 // Categories CRUD
 router.get('/categories', optionalAuth, asyncHandler(async (req, res) => {
-  const items = await EquipmentCategory.find({}).sort({ name: 1 });
+  let categoryQuery = EquipmentCategory.find({}).sort({ name: 1 });
+  if (typeof categoryQuery.lean === 'function') categoryQuery = categoryQuery.lean();
+  const items = await categoryQuery;
+  if (!req.user) {
+    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+  }
   res.json({ success: true, data: { items } });
 }));
 

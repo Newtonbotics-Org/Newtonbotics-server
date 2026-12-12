@@ -19,6 +19,9 @@ module.exports = (req, res, next) => {
       console.log(
         `[RES] id=${req.requestId} ${req.method} ${req.originalUrl} status=${res.statusCode} ${level} duration=${durationMs}ms`
       );
+      if (durationMs >= 500) {
+        console.warn(`[SLOW_REQ] id=${req.requestId} ${req.method} ${req.originalUrl} duration=${durationMs}ms`);
+      }
     });
   } catch (_) {
     // Do not block requests if logging middleware fails

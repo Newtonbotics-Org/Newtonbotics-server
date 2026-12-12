@@ -104,7 +104,8 @@ const attemptConnect = async ({ quick = false } = {}) => {
     : parseInt(process.env.MONGO_SERVER_SELECTION_TIMEOUT_MS, 10) || 10000;
 
   const options = {
-    maxPoolSize: 5,
+    maxPoolSize: parseInt(process.env.MONGO_MAX_POOL_SIZE, 10) || 5,
+    maxIdleTimeMS: parseInt(process.env.MONGO_MAX_IDLE_TIME_MS, 10) || 30000,
     serverSelectionTimeoutMS,
     socketTimeoutMS: parseInt(process.env.MONGO_SOCKET_TIMEOUT_MS, 10) || 20000,
     connectTimeoutMS: parseInt(process.env.MONGO_CONNECT_TIMEOUT_MS, 10) || 10000,

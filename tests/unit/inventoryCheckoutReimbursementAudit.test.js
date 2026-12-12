@@ -393,6 +393,30 @@ describe('RBAC, Inventory Checkouts, Audit, Decommission & Reimbursements', () =
     expect(mockEquipmentDocs[0].condition).toBe('damaged');
   });
 
+  test('GET /api/inventory/checkouts/my requires auth and returns items array', async () => {
+    const app = makeApp();
+    const unauth = await request(app).get('/api/inventory/checkouts/my');
+    expect(unauth.status).toBe(401);
+
+    // Mock aggregate for queryCheckouts
+    const Equipment = require('../../src/models/Equipment');
+    Equipment.aggregate = jest.fn(async () => [{ metadata: [{ total: 0 }], items: [] }]);
+    const memberHeaders = { Authorization: 'Bearer tok', 'x-test-userid': '507f1f77bcf86cd799439099', 'x-test-role': 'team_member' };
+    const emptyRes = await request(app).get('/api/inventory/checkouts/my?limit=50').set(memberHeaders);
+    expect(emptyRes.status).toBe(200);
+    expect(Array.isArray(emptyRes.body.data.items)).toBe(true);
+    expect(emptyRes.body.data.items).toHaveLength(0);
+
+    Equipment.aggregate = jest.fn(async () => [{
+      metadata: [{ total: 1 }],
+      items: [{ _id: 'c1', equipmentId: '507f1f77bcf86cd799439031', equipmentName: 'LiPo 4S Battery', quantity: 1, status: 'requested' }],
+    }]);
+    const listRes = await request(app).get('/api/inventory/checkouts/my?limit=50').set(memberHeaders);
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.data.items).toHaveLength(1);
+    expect(listRes.body.data.items[0].equipmentName).toBe('LiPo 4S Battery');
+  });
+
   test('Audit variance and dual-approval decommission workflow', async () => {
     const app = makeApp();
     const eqId = '507f1f77bcf86cd799439031';
