@@ -124,14 +124,17 @@ router.get(
 
     const sortSpec = { [sort]: order === 'asc' ? 1 : -1 };
 
+    let projectsQuery = Project.find(filter)
+      .populate('mentorId', 'firstName lastName email role')
+      .populate('teamLeaderId', 'firstName lastName email role')
+      .populate('teamMembers.userId', 'firstName lastName email role profileImageUrl')
+      .limit(limit)
+      .skip(skip)
+      .sort(sortSpec);
+    if (typeof projectsQuery.lean === 'function') projectsQuery = projectsQuery.lean();
+
     const [items, total] = await Promise.all([
-      Project.find(filter)
-        .populate('mentorId', 'firstName lastName email role')
-        .populate('teamLeaderId', 'firstName lastName email role')
-        .populate('teamMembers.userId', 'firstName lastName email role profileImageUrl')
-        .limit(limit)
-        .skip(skip)
-        .sort(sortSpec),
+      projectsQuery,
       Project.countDocuments(filter),
     ]);
 

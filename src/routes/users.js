@@ -1069,6 +1069,10 @@ module.exports = router;
 
 // Build a consolidated dashboard for a single userId
 async function buildUserDashboard(userId) {
+  let userQuery = User.findById(userId).select('-passwordHash');
+  if (typeof userQuery?.lean === 'function') userQuery = userQuery.lean();
+  const useMsgCount = typeof InternalMessage.countDocuments === 'function';
+
   const [
     user,
     leadOrMemberProjects,
@@ -1077,11 +1081,12 @@ async function buildUserDashboard(userId) {
     instructedWorkshops,
     registeredWorkshops,
     inboxMessages,
-    sentMessages,
+    inboxCountRaw,
+    sentCount,
     newsApplications,
     projectRequestsSubmitted
   ] = await Promise.all([
-    User.findById(userId).select('-passwordHash'),
+    userQuery,
     Project.find({ $or: [{ teamLeaderId: userId }, { 'teamMembers.userId': userId }] })
       .select('title status startDate endDate teamLeaderId teamMembers achievements category progress')
       .lean(),
@@ -1089,19 +1094,21 @@ async function buildUserDashboard(userId) {
       .select('title type startDate endDate status')
       .lean(),
     Event.find({ 'registrations.userId': userId })
-      .select('title type startDate endDate status registrations')
+      .select({ title: 1, type: 1, startDate: 1, endDate: 1, status: 1, registrations: { $elemMatch: { userId } } })
       .lean(),
     Workshop.find({ instructorId: userId })
       .select('title startDate endDate status credits')
       .lean(),
     Workshop.find({ 'registrations.userId': userId })
-      .select('title startDate endDate status credits registrations')
+      .select({ title: 1, startDate: 1, endDate: 1, status: 1, credits: 1, registrations: { $elemMatch: { userId } } })
       .lean(),
-    InternalMessage.find({ recipientId: userId }).sort({ createdAt: -1 }).limit(50).lean(),
-    InternalMessage.find({ senderId: userId }).sort({ createdAt: -1 }).limit(50).lean(),
+    InternalMessage.find({ recipientId: userId }).select('subject isRead createdAt').sort({ createdAt: -1 }).limit(10).lean(),
+    useMsgCount ? InternalMessage.countDocuments({ recipientId: userId }) : Promise.resolve(null),
+    useMsgCount ? InternalMessage.countDocuments({ senderId: userId }) : Promise.resolve(0),
     NewsApplication.find({ 'applicant.userId': userId }).select('type status submittedAt').lean(),
     ProjectRequest.find({ submittedBy: userId }).select('title status submittedAt').lean(),
   ]);
+  const inboxCount = inboxCountRaw !== null ? inboxCountRaw : inboxMessages.length;
 
   if (!user) return null;
 
@@ -1166,9 +1173,9 @@ async function buildUserDashboard(userId) {
       participatedCount: totalCompetitions
     },
     communications: {
-      inboxCount: inboxMessages.length,
-      sentCount: sentMessages.length,
-      recentInbox: inboxMessages.slice(0, 10).map(m => ({ id: m._id, subject: m.subject, isRead: m.isRead, createdAt: m.createdAt }))
+      inboxCount,
+      sentCount,
+      recentInbox: inboxMessages.map(m => ({ id: m._id, subject: m.subject, isRead: m.isRead, createdAt: m.createdAt }))
     },
     applications: {
       newsApplications,
