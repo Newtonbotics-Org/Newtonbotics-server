@@ -9,7 +9,7 @@ const ADMIN_ROLE_PAGE_MATRIX = Object.freeze({
   lab_vice_president: ['*'],
   event_manager: ['dashboard', 'events', 'achievements', 'inventory', 'reimbursements'],
   project_manager: ['dashboard', 'achievements', 'projects', 'project_requests', 'project_inventory', 'reimbursements'],
-  finance_manager: ['dashboard', 'inventory', 'project_inventory', 'orders', 'reimbursements'],
+  finance_manager: ['dashboard', 'inventory', 'project_inventory', 'orders', 'reimbursements', 'budget'],
   social_media_manager: ['dashboard', 'events', 'news', 'achievements', 'media', 'contact'],
   inventory_manager: ['dashboard', 'events', 'inventory', 'project_inventory'],
 });

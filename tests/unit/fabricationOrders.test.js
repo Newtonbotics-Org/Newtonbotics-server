@@ -122,6 +122,26 @@ jest.mock('../../src/services/emailService', () => ({
   sendFabricationStatusEmail: jest.fn(async () => ({ sent: true })),
 }));
 
+jest.mock('../../src/models/PrintingColour', () => ({
+  countDocuments: jest.fn(async () => 0),
+  find: jest.fn(() => ({
+    sort: jest.fn(() => ({
+      lean: jest.fn(async () => []),
+    })),
+  })),
+  findOne: jest.fn(async () => null),
+  findById: jest.fn(async () => null),
+  create: jest.fn(async (doc) => ({ _id: '507f1f77bcf86cd799439088', ...doc })),
+}));
+
+jest.mock('../../src/services/budgetService', () => {
+  const actual = jest.requireActual('../../src/services/budgetService');
+  return {
+    ...actual,
+    recordLedgerEntry: jest.fn(async () => ({ transaction: { _id: 'tx_mock' }, deduplicated: false })),
+  };
+});
+
 const emailService = require('../../src/services/emailService');
 const fabricationRouter = require('../../src/routes/fabricationOrders');
 
