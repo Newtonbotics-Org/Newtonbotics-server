@@ -12,6 +12,7 @@ const {
   authorizationErrorHandler,
 } = require('../middleware/errorHandler');
 const { hasFullAdminAccess, hasSubrole } = require('../config/adminPermissions');
+const { recordLedgerEntry, toPaise } = require('../services/budgetService');
 
 function generateReimbursementId() {
   const year = new Date().getFullYear();
@@ -455,11 +456,33 @@ router.post(
 
     const item = await Reimbursement.findById(req.params.id);
     if (!item) throw notFoundErrorHandler('Reimbursement');
+    if (item.status === 'paid') {
+      return res.json({
+        success: true,
+        message: 'Reimbursement already marked as Paid',
+        data: { item: serializeReimbursement(item), budgetDuplicate: true },
+      });
+    }
     if (item.status !== 'finance_approved') {
       return res.status(400).json({ success: false, message: 'Reimbursement must be Finance Approved before marking Paid' });
     }
 
     const actorName = [req.user.firstName, req.user.lastName].filter(Boolean).join(' ').trim() || req.user.email || 'Finance Manager';
+    const budgetResult = await recordLedgerEntry({
+      transactionType: 'reimbursement_payout',
+      direction: 'debit',
+      amountPaise: toPaise(item.amount),
+      description: `Reimbursement payout ${item.requestId} (${item.memberName})`,
+      reason: req.body.remarks || `Reimbursement paid (${req.body.paymentReference})`,
+      idempotencyKey: `reimbursement_payout:${item._id}`,
+      linkedReimbursementId: item._id,
+      linkedReimbursementRequestId: item.requestId,
+      linkedPaymentReference: req.body.paymentReference,
+      performedBy: req.user.id,
+      performedByName: actorName,
+      allowNegative: false,
+    });
+
     item.status = 'paid';
     item.paidDate = new Date(req.body.paidDate);
     item.paymentReference = req.body.paymentReference;
@@ -474,7 +497,68 @@ router.post(
     });
 
     await item.save();
-    res.json({ success: true, message: 'Reimbursement marked as Paid', data: { item: serializeReimbursement(item) } });
+    res.json({
+      success: true,
+      message: 'Reimbursement marked as Paid',
+      data: { item: serializeReimbursement(item), budgetTransaction: budgetResult.transaction },
+    });
+  })
+);
+
+// POST /api/reimbursements/:id/reverse - Reverse a paid reimbursement via linked credit adjustment
+router.post(
+  '/:id/reverse',
+  verifyToken,
+  requireAdminPageAccess('reimbursements'),
+  [
+    param('id').isMongoId(),
+    body('reason').isString().trim().isLength({ min: 3, max: 500 }),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
+
+    if (!hasSubrole(req.user, 'finance_manager') && !hasFullAdminAccess(req.user)) {
+      throw authorizationErrorHandler('Only Finance Manager or full admin can reverse paid reimbursements.');
+    }
+
+    const item = await Reimbursement.findById(req.params.id);
+    if (!item) throw notFoundErrorHandler('Reimbursement');
+    if (item.status !== 'paid') {
+      return res.status(400).json({ success: false, message: 'Only Paid reimbursements can be reversed' });
+    }
+
+    const actorName = [req.user.firstName, req.user.lastName].filter(Boolean).join(' ').trim() || req.user.email || 'Finance Manager';
+    const budgetResult = await recordLedgerEntry({
+      transactionType: 'reimbursement_reversal',
+      direction: 'credit',
+      amountPaise: toPaise(item.amount),
+      description: `Reimbursement reversal ${item.requestId} (${item.memberName})`,
+      reason: req.body.reason,
+      idempotencyKey: `reimbursement_reversal:${item._id}`,
+      linkedReimbursementId: item._id,
+      linkedReimbursementRequestId: item.requestId,
+      linkedPaymentReference: item.paymentReference || '',
+      performedBy: req.user.id,
+      performedByName: actorName,
+    });
+
+    item.status = 'rejected';
+    item.rejectionReason = `Payment reversed: ${req.body.reason}`;
+    item.remarks = req.body.reason;
+    item.auditTrail.push({
+      action: 'rejected',
+      performedBy: req.user.id,
+      performedByName: actorName,
+      notes: `Payment reversed: ${req.body.reason}`,
+    });
+
+    await item.save();
+    res.json({
+      success: true,
+      message: 'Reimbursement payment reversed and credited back to budget',
+      data: { item: serializeReimbursement(item), budgetTransaction: budgetResult.transaction },
+    });
   })
 );
 

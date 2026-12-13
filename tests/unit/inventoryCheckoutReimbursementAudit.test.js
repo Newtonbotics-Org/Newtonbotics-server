@@ -39,6 +39,13 @@ jest.mock('../../src/middleware/auth', () => {
 jest.mock('../../src/services/notificationService', () => ({
   createAndSendNotification: jest.fn(async () => ({ success: true })),
 }));
+jest.mock('../../src/services/budgetService', () => {
+  const actual = jest.requireActual('../../src/services/budgetService');
+  return {
+    ...actual,
+    recordLedgerEntry: jest.fn(async () => ({ transaction: { _id: 'tx_mock' }, deduplicated: false })),
+  };
+});
 const mockSendDamageLoss = jest.fn(async () => ({ success: true }));
 jest.mock('../../src/services/emailService', () => ({
   sendOverdueCheckoutReminderEmail: (...args) => mockSendOverdue(...args),

@@ -8,6 +8,10 @@ const DecommissionRequest = require('../src/models/DecommissionRequest');
 const Reimbursement = require('../src/models/Reimbursement');
 const InventoryTransfer = require('../src/models/InventoryTransfer');
 const ComponentRequest = require('../src/models/ComponentRequest');
+const FabricationOrder = require('../src/models/FabricationOrder');
+const PrintingColour = require('../src/models/PrintingColour');
+const BudgetAccount = require('../src/models/BudgetAccount');
+const BudgetTransaction = require('../src/models/BudgetTransaction');
 const { normalizeStorageLocation } = require('../src/config/inventoryLocations');
 
 async function runMigration({ dryRun = false } = {}) {
@@ -61,6 +65,10 @@ async function runMigration({ dryRun = false } = {}) {
       Reimbursement.syncIndexes(),
       InventoryTransfer.syncIndexes(),
       ComponentRequest.syncIndexes(),
+      FabricationOrder.syncIndexes(),
+      PrintingColour.syncIndexes(),
+      BudgetAccount.syncIndexes(),
+      BudgetTransaction.syncIndexes(),
     ]);
   }
 

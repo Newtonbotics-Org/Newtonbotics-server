@@ -41,6 +41,32 @@ const pricingBreakdownSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const deliveryDateHistorySchema = new mongoose.Schema(
+  {
+    previousDate: { type: Date, default: null },
+    newDate: { type: Date, required: true },
+    reason: { type: String, trim: true, maxlength: 500, default: '' },
+    changedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    changedByName: { type: String, trim: true, maxlength: 150 },
+    changedAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
+const orderPaymentSchema = new mongoose.Schema(
+  {
+    type: { type: String, enum: ['payment', 'refund'], default: 'payment' },
+    amount: { type: Number, required: true, min: 0.01 },
+    amountPaise: { type: Number, required: true, min: 1 },
+    paymentReference: { type: String, trim: true, maxlength: 120, default: '' },
+    note: { type: String, trim: true, maxlength: 500, default: '' },
+    recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    recordedByName: { type: String, trim: true, maxlength: 150 },
+    recordedAt: { type: Date, default: Date.now },
+  },
+  { _id: true }
+);
+
 const engravingItemSchema = new mongoose.Schema(
   {
     imageUrl: { type: String, required: true, trim: true, maxlength: 1000 },
@@ -88,11 +114,15 @@ const fabricationOrderSchema = new mongoose.Schema(
     quotedAt: { type: Date },
     quotedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
 
-    paymentStatus: { type: String, enum: ['unpaid', 'paid'], default: 'unpaid', index: true },
+    paymentStatus: { type: String, enum: ['unpaid', 'partial', 'paid', 'refunded'], default: 'unpaid', index: true },
+    paidAmountPaise: { type: Number, min: 0, default: 0 },
+    refundedAmountPaise: { type: Number, min: 0, default: 0 },
+    payments: { type: [orderPaymentSchema], default: [] },
     paymentConfirmedAt: { type: Date },
     paymentConfirmedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     paymentReference: { type: String, trim: true, maxlength: 120 },
     estimatedDeliveryDate: { type: Date },
+    deliveryDateHistory: { type: [deliveryDateHistorySchema], default: [] },
 
     status: { type: String, enum: ORDER_STATUSES, default: 'Pending Review', index: true },
     statusReason: { type: String, trim: true, maxlength: 500 },

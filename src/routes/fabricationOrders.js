@@ -4,7 +4,9 @@ const rateLimit = require('express-rate-limit');
 const { body, param, validationResult } = require('express-validator');
 const { verifyToken } = require('../middleware/auth');
 const FabricationOrder = require('../models/FabricationOrder');
+const PrintingColour = require('../models/PrintingColour');
 const AdminSettings = require('../models/AdminSettings');
+const { recordLedgerEntry, toPaise, fromPaise } = require('../services/budgetService');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
 const {
   DOOM_SPECIAL_RATES,
@@ -153,8 +155,11 @@ function toPublicTrackingView(order) {
     quotedAmount: order.quotedAmount ?? null,
     pricingBreakdown: order.pricingBreakdown || null,
     paymentStatus: order.paymentStatus,
+    paidAmount: fromPaise(order.paidAmountPaise || 0),
+    refundedAmount: fromPaise(order.refundedAmountPaise || 0),
     paymentConfirmedAt: order.paymentConfirmedAt || null,
     estimatedDeliveryDate: order.estimatedDeliveryDate || null,
+    deliveryDateHistory: Array.isArray(order.deliveryDateHistory) ? order.deliveryDateHistory : [],
     completedAt: order.completedAt || null,
     createdAt: order.createdAt,
     updatedAt: order.updatedAt,
@@ -329,6 +334,23 @@ router.post(
       } else {
         resolvedSizingMode = 'default';
         resolvedModelHeightCm = undefined;
+      }
+
+      if (Array.isArray(selectedColours) && selectedColours.length > 0) {
+        const configuredCount = await PrintingColour.countDocuments({});
+        if (configuredCount > 0) {
+          const activeDocs = await PrintingColour.find({ isActive: true }).select('name normalizedName').lean();
+          const activeByNorm = new Map(activeDocs.map((c) => [c.normalizedName, c.name]));
+          for (const rawColour of selectedColours) {
+            const norm = String(rawColour || '').trim().toLowerCase().replace(/\s+/g, ' ');
+            if (!activeByNorm.has(norm)) {
+              return res.status(400).json({
+                success: false,
+                message: `Colour "${rawColour}" is inactive or unavailable for new 3D printing orders.`,
+              });
+            }
+          }
+        }
       }
     }
 
@@ -648,12 +670,193 @@ router.post(
   })
 );
 
-// Admin: Manually confirm payment receipt
+// Public: List available 3D printing colours (active only for public; ?includeInactive=true for admins)
+router.get(
+  '/colours',
+  asyncHandler(async (req, res) => {
+    const filter = {};
+    if (req.query.includeInactive !== 'true') {
+      filter.isActive = true;
+    }
+    const items = await PrintingColour.find(filter).sort({ name: 1 }).lean();
+    res.json({ success: true, data: { items } });
+  })
+);
+
+// Admin: Create a 3D printing colour
+router.post(
+  '/admin/colours',
+  ...fabricationManagersOnly,
+  [
+    body('name').isString().trim().isLength({ min: 1, max: 50 }),
+    body('hexCode').optional({ nullable: true, checkFalsy: true }).matches(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i).withMessage('Valid hex colour code required (e.g. #111827)'),
+    body('isActive').optional().isBoolean().toBoolean(),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const cleanName = String(req.body.name).trim().replace(/\s+/g, ' ');
+    const normalizedName = cleanName.toLowerCase();
+    const existing = await PrintingColour.findOne({ normalizedName });
+    if (existing) {
+      return res.status(409).json({ success: false, message: `Colour "${existing.name}" already exists.` });
+    }
+    const userId = req.user._id || req.user.id;
+    const created = await PrintingColour.create({
+      name: cleanName,
+      normalizedName,
+      hexCode: req.body.hexCode || '',
+      isActive: req.body.isActive !== undefined ? Boolean(req.body.isActive) : true,
+      createdBy: userId,
+      updatedBy: userId,
+    });
+    res.status(201).json({ success: true, data: { item: created } });
+  })
+);
+
+// Admin: Update or activate/deactivate a 3D printing colour
+router.put(
+  '/admin/colours/:colourId',
+  ...fabricationManagersOnly,
+  [
+    param('colourId').isMongoId(),
+    body('name').optional().isString().trim().isLength({ min: 1, max: 50 }),
+    body('hexCode').optional({ nullable: true, checkFalsy: true }).matches(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i),
+    body('isActive').optional().isBoolean().toBoolean(),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const colour = await PrintingColour.findById(req.params.colourId);
+    if (!colour) throw notFoundErrorHandler('Printing colour');
+
+    if (req.body.name !== undefined) {
+      const cleanName = String(req.body.name).trim().replace(/\s+/g, ' ');
+      const normalizedName = cleanName.toLowerCase();
+      const dup = await PrintingColour.findOne({ normalizedName, _id: { $ne: colour._id } });
+      if (dup) {
+        return res.status(409).json({ success: false, message: `Colour "${dup.name}" already exists.` });
+      }
+      colour.name = cleanName;
+      colour.normalizedName = normalizedName;
+    }
+    if (req.body.hexCode !== undefined) colour.hexCode = req.body.hexCode || '';
+    if (req.body.isActive !== undefined) colour.isActive = Boolean(req.body.isActive);
+    colour.updatedBy = req.user._id || req.user.id;
+    await colour.save();
+    res.json({ success: true, data: { item: colour } });
+  })
+);
+
+// Admin: Update selected colour(s) on an individual order
+router.put(
+  '/admin/:id/colour',
+  ...fabricationManagersOnly,
+  [
+    param('id').isMongoId(),
+    body('selectedColours').isArray({ min: 1, max: 20 }),
+    body('selectedColours.*').isString().trim().isLength({ min: 1, max: 50 }),
+    body('note').optional({ nullable: true }).isString().trim().isLength({ max: 500 }),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const existing = await FabricationOrder.findById(req.params.id);
+    if (!existing || existing.isDeleted) throw notFoundErrorHandler('Fabrication order');
+
+    const prevColours = Array.isArray(existing.selectedColours) ? existing.selectedColours : [];
+    const nextColours = Array.from(new Set(req.body.selectedColours.map((c) => String(c).trim()).filter(Boolean)));
+    const userId = req.user._id || req.user.id;
+    const managerName = actorName(req.user);
+
+    const updated = await FabricationOrder.findByIdAndUpdate(
+      req.params.id,
+      {
+        $set: {
+          selectedColours: nextColours,
+          colourCount: Math.max(1, nextColours.length),
+        },
+        $push: {
+          auditHistory: {
+            action: 'colour_updated',
+            note:
+              req.body.note ||
+              `Colours updated from [${prevColours.join(', ') || 'None'}] to [${nextColours.join(', ')}]`,
+            changedBy: userId,
+            changedByName: managerName,
+            changedAt: new Date(),
+          },
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    res.json({ success: true, data: { item: updated } });
+  })
+);
+
+// Admin: Set or update expected delivery date with full change history
+router.put(
+  '/admin/:id/delivery-date',
+  ...fabricationManagersOnly,
+  [
+    param('id').isMongoId(),
+    body('estimatedDeliveryDate').isISO8601().withMessage('Valid delivery date is required'),
+    body('reason').optional({ nullable: true }).isString().trim().isLength({ max: 500 }),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const nextDate = new Date(req.body.estimatedDeliveryDate);
+    if (Number.isNaN(nextDate.getTime())) {
+      return res.status(400).json({ success: false, message: 'Invalid delivery date.' });
+    }
+    const minValid = new Date('2020-01-01T00:00:00Z');
+    const maxValid = new Date('2100-01-01T00:00:00Z');
+    if (nextDate < minValid || nextDate > maxValid) {
+      return res.status(400).json({ success: false, message: 'Delivery date is out of valid range.' });
+    }
+
+    const existing = await FabricationOrder.findById(req.params.id);
+    if (!existing || existing.isDeleted) throw notFoundErrorHandler('Fabrication order');
+
+    const now = new Date();
+    const userId = req.user._id || req.user.id;
+    const managerName = actorName(req.user);
+    const previousDate = existing.estimatedDeliveryDate || null;
+
+    const updated = await FabricationOrder.findByIdAndUpdate(
+      req.params.id,
+      {
+        $set: { estimatedDeliveryDate: nextDate },
+        $push: {
+          deliveryDateHistory: {
+            previousDate,
+            newDate: nextDate,
+            reason: req.body.reason || '',
+            changedBy: userId,
+            changedByName: managerName,
+            changedAt: now,
+          },
+          auditHistory: {
+            action: 'delivery_date_updated',
+            note: `Delivery date set to ${nextDate.toISOString().split('T')[0]}${req.body.reason ? ` (${req.body.reason})` : ''}`,
+            changedBy: userId,
+            changedByName: managerName,
+            changedAt: now,
+          },
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    res.json({ success: true, data: { item: updated } });
+  })
+);
+
+// Admin: Manually confirm payment receipt (supports full and partial payments, integrated with budget ledger)
 router.post(
   '/admin/:id/confirm-payment',
   ...fabricationManagersOnly,
   [
     param('id').isMongoId(),
+    body('amount').optional({ nullable: true }).isFloat({ gt: 0, max: 10000000 }),
     body('paymentReference').optional({ nullable: true }).isString().trim().isLength({ max: 120 }),
     body('note').optional({ nullable: true }).isString().trim().isLength({ max: 500 }),
   ],
@@ -667,35 +870,103 @@ router.post(
         message: 'Payment has already been confirmed for this order.',
       });
     }
-    if (existing.status !== 'Awaiting Payment') {
+    if (!['Awaiting Payment'].includes(existing.status)) {
       return res.status(409).json({
         success: false,
         message: `Cannot confirm payment while order is "${existing.status}". Order must be "Awaiting Payment".`,
       });
     }
 
+    const quotedPaise = toPaise(existing.quotedAmount || 0);
+    const alreadyPaidPaise = Number(existing.paidAmountPaise || 0);
+    const remainingPaise = Math.max(0, quotedPaise - alreadyPaidPaise);
+    const requestedPaise =
+      req.body.amount !== undefined && req.body.amount !== null
+        ? toPaise(req.body.amount)
+        : remainingPaise;
+
+    if (!Number.isInteger(requestedPaise) || requestedPaise <= 0) {
+      return res.status(400).json({ success: false, message: 'Payment amount must be greater than zero.' });
+    }
+    if (quotedPaise > 0 && requestedPaise > remainingPaise) {
+      return res.status(400).json({
+        success: false,
+        message: `Payment amount exceeds remaining balance (₹${fromPaise(remainingPaise)}).`,
+      });
+    }
+
+    const paymentRef = String(req.body.paymentReference || '').trim();
+    if (
+      paymentRef &&
+      Array.isArray(existing.payments) &&
+      existing.payments.some((p) => p.type === 'payment' && p.paymentReference === paymentRef)
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: `Duplicate payment reference "${paymentRef}" already recorded for this order.`,
+      });
+    }
+
     const now = new Date();
-    const estimatedDeliveryDate = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
     const userId = req.user._id || req.user.id;
     const managerName = actorName(req.user);
+    const nextPaidPaise = alreadyPaidPaise + requestedPaise;
+    const isFullyPaid = quotedPaise <= 0 || nextPaidPaise >= quotedPaise;
+    const nextPaymentStatus = isFullyPaid ? 'paid' : 'partial';
+    const nextOrderStatus = isFullyPaid ? 'Payment Received' : 'Awaiting Payment';
+    const estimatedDeliveryDate =
+      existing.estimatedDeliveryDate || (isFullyPaid ? new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000) : undefined);
+
+    const paymentSubId = new (require('mongoose').Types.ObjectId)();
+    const idempotencyKey = paymentRef
+      ? `order_payment:${existing._id}:${paymentRef}`
+      : `order_payment:${existing._id}:${paymentSubId}`;
+
+    const budgetResult = await recordLedgerEntry({
+      transactionType: 'order_payment',
+      direction: 'credit',
+      amountPaise: requestedPaise,
+      description: `${isFullyPaid ? 'Order payment' : 'Partial order payment'} for ${existing.orderReference} (${existing.customerName})`,
+      reason: req.body.note || (paymentRef ? `Payment ref ${paymentRef}` : 'Order payment confirmed'),
+      idempotencyKey,
+      linkedOrderId: existing._id,
+      linkedOrderReference: existing.orderReference,
+      linkedPaymentReference: paymentRef,
+      performedBy: userId,
+      performedByName: managerName,
+    });
 
     const updated = await FabricationOrder.findOneAndUpdate(
-      { _id: req.params.id, status: 'Awaiting Payment', paymentStatus: 'unpaid' },
+      { _id: req.params.id, status: 'Awaiting Payment', paidAmountPaise: alreadyPaidPaise },
       {
         $set: {
-          status: 'Payment Received',
-          paymentStatus: 'paid',
+          status: nextOrderStatus,
+          paymentStatus: nextPaymentStatus,
+          paidAmountPaise: nextPaidPaise,
           paymentConfirmedAt: now,
           paymentConfirmedBy: userId,
-          paymentReference: req.body.paymentReference || '',
-          estimatedDeliveryDate,
+          ...(paymentRef ? { paymentReference: paymentRef } : {}),
+          ...(estimatedDeliveryDate ? { estimatedDeliveryDate } : {}),
         },
         $push: {
+          payments: {
+            _id: paymentSubId,
+            type: 'payment',
+            amount: fromPaise(requestedPaise),
+            amountPaise: requestedPaise,
+            paymentReference: paymentRef,
+            note: req.body.note || '',
+            recordedBy: userId,
+            recordedByName: managerName,
+            recordedAt: now,
+          },
           auditHistory: {
-            action: 'payment_confirmed',
-            fromStatus: 'Awaiting Payment',
-            toStatus: 'Payment Received',
-            note: req.body.note || 'Payment receipt manually confirmed',
+            action: isFullyPaid ? 'payment_confirmed' : 'partial_payment_confirmed',
+            fromStatus: existing.status,
+            toStatus: nextOrderStatus,
+            note:
+              req.body.note ||
+              `${isFullyPaid ? 'Full' : 'Partial'} payment of ₹${fromPaise(requestedPaise)} confirmed${paymentRef ? ` (${paymentRef})` : ''}`,
             changedBy: userId,
             changedByName: managerName,
             changedAt: now,
@@ -713,18 +984,107 @@ router.post(
     }
 
     let emailSent = false;
-    try {
-      const trackingToken = decryptTrackingToken(existing.trackingTokenEncrypted);
-      const emailResult = await sendFabricationPaymentConfirmedEmail({
-        order: updated,
-        trackingToken,
-      });
-      emailSent = Boolean(emailResult?.sent);
-    } catch (err) {
-      logger.error('Failed sending payment confirmation email:', err);
+    if (isFullyPaid) {
+      try {
+        const trackingToken = decryptTrackingToken(existing.trackingTokenEncrypted);
+        const emailResult = await sendFabricationPaymentConfirmedEmail({
+          order: updated,
+          trackingToken,
+        });
+        emailSent = Boolean(emailResult?.sent);
+      } catch (err) {
+        logger.error('Failed sending payment confirmation email:', err);
+      }
     }
 
-    res.json({ success: true, data: { item: updated, emailSent } });
+    res.json({ success: true, data: { item: updated, emailSent, budgetTransaction: budgetResult.transaction } });
+  })
+);
+
+// Admin: Record refund / payment reversal (creates linked debit in budget ledger without deleting history)
+router.post(
+  '/admin/:id/refund',
+  ...fabricationManagersOnly,
+  [
+    param('id').isMongoId(),
+    body('amount').isFloat({ gt: 0, max: 10000000 }),
+    body('reason').isString().trim().isLength({ min: 3, max: 500 }),
+    body('paymentReference').optional({ nullable: true }).isString().trim().isLength({ max: 120 }),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const existing = await FabricationOrder.findById(req.params.id);
+    if (!existing || existing.isDeleted) throw notFoundErrorHandler('Fabrication order');
+
+    const refundPaise = toPaise(req.body.amount);
+    const paidPaise = Number(existing.paidAmountPaise || (existing.paymentStatus === 'paid' ? toPaise(existing.quotedAmount || 0) : 0));
+    const alreadyRefundedPaise = Number(existing.refundedAmountPaise || 0);
+    const refundablePaise = Math.max(0, paidPaise - alreadyRefundedPaise);
+
+    if (refundPaise > refundablePaise) {
+      return res.status(400).json({
+        success: false,
+        message: `Refund exceeds refundable paid balance (₹${fromPaise(refundablePaise)}).`,
+      });
+    }
+
+    const now = new Date();
+    const userId = req.user._id || req.user.id;
+    const managerName = actorName(req.user);
+    const refundSubId = new (require('mongoose').Types.ObjectId)();
+    const ref = String(req.body.paymentReference || '').trim();
+    const idempotencyKey = ref ? `order_refund:${existing._id}:${ref}` : `order_refund:${existing._id}:${refundSubId}`;
+
+    const budgetResult = await recordLedgerEntry({
+      transactionType: 'order_refund',
+      direction: 'debit',
+      amountPaise: refundPaise,
+      description: `Order refund for ${existing.orderReference} (${existing.customerName})`,
+      reason: req.body.reason,
+      idempotencyKey,
+      linkedOrderId: existing._id,
+      linkedOrderReference: existing.orderReference,
+      linkedPaymentReference: ref,
+      performedBy: userId,
+      performedByName: managerName,
+      allowNegative: false,
+    });
+
+    const nextRefundedPaise = alreadyRefundedPaise + refundPaise;
+    const nextPaymentStatus = nextRefundedPaise >= paidPaise ? 'refunded' : existing.paymentStatus;
+
+    const updated = await FabricationOrder.findByIdAndUpdate(
+      req.params.id,
+      {
+        $set: {
+          refundedAmountPaise: nextRefundedPaise,
+          paymentStatus: nextPaymentStatus,
+        },
+        $push: {
+          payments: {
+            _id: refundSubId,
+            type: 'refund',
+            amount: fromPaise(refundPaise),
+            amountPaise: refundPaise,
+            paymentReference: ref,
+            note: req.body.reason,
+            recordedBy: userId,
+            recordedByName: managerName,
+            recordedAt: now,
+          },
+          auditHistory: {
+            action: 'payment_refunded',
+            note: `Refunded ₹${fromPaise(refundPaise)}: ${req.body.reason}`,
+            changedBy: userId,
+            changedByName: managerName,
+            changedAt: now,
+          },
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    res.json({ success: true, data: { item: updated, budgetTransaction: budgetResult.transaction } });
   })
 );
 

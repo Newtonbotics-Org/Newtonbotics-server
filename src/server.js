@@ -44,6 +44,7 @@ const attendanceRoutes = require('./routes/attendance');
 const impactMetricsRoutes = require('./routes/impactMetrics');
 const envVaultRoutes = require('./routes/envVault');
 const reimbursementRoutes = require('./routes/reimbursements');
+const budgetRoutes = require('./routes/budget');
 const achievementRoutes = require('./routes/achievements');
 const fabricationOrderRoutes = require('./routes/fabricationOrders');
 
@@ -177,6 +178,7 @@ app.use('/api/env-vault', envVaultRoutes);
 app.use('/api/achievements', achievementRoutes);
 app.use('/api/fabrication-orders', fabricationOrderRoutes);
 app.use('/api/reimbursements', reimbursementRoutes);
+app.use('/api/budget', budgetRoutes);
 
 // Error handling middleware
 app.use(notFoundHandler);
