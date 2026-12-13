@@ -7,6 +7,7 @@ const MediaCategory = require('../models/MediaCategory');
 const MediaCollection = require('../models/MediaCollection');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
 const { pickFields } = require('../utils/pickFields');
+const { escapeRegex } = require('../utils/querySafety');
 
 const MEDIA_MUTABLE_FIELDS = [
   'title',
@@ -75,7 +76,10 @@ router.get(
     const filter = {};
     if (fileType) filter.fileType = fileType;
     if (categoryId) filter.categoryId = categoryId;
-    if (q) filter.title = { $regex: q, $options: 'i' };
+    if (q) {
+      const safeQ = escapeRegex(q);
+      if (safeQ) filter.title = { $regex: safeQ, $options: 'i' };
+    }
     applyLabMembersOnlyFilter(filter, req.user);
     const [items, total] = await Promise.all([
       Media.find(filter).limit(limit).skip(skip).sort({ createdAt: -1 }),

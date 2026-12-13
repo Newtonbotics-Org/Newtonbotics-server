@@ -7,7 +7,7 @@ const { getRedisClient } = require('../config/redis');
 const isRedisEnabled = () => process.env.REDIS_ENABLED === 'true';
 const User = require('../models/User');
 const { asyncHandler, ApiError, validationErrorHandler, conflictErrorHandler, authenticationErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
-const { verifyToken } = require('../middleware/auth');
+const { verifyToken, authRateLimit } = require('../middleware/auth');
 const logger = require('../utils/logger');
 const { sendPasswordResetEmail, sendPasswordResetOtpEmail } = require('../services/emailService');
 const RoleApproval = require('../models/RoleApproval');
@@ -169,7 +169,7 @@ const changePasswordValidation = [
 // @route   POST /api/auth/register
 // @desc    Register a new user
 // @access  Public
-router.post('/register', registerValidation, asyncHandler(async (req, res) => {
+router.post('/register', authRateLimit, registerValidation, asyncHandler(async (req, res) => {
   // Check for validation errors
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -295,7 +295,7 @@ router.post('/register', registerValidation, asyncHandler(async (req, res) => {
 // @route   POST /api/auth/login
 // @desc    Authenticate user & get token
 // @access  Public
-router.post('/login', loginValidation, asyncHandler(async (req, res) => {
+router.post('/login', authRateLimit, loginValidation, asyncHandler(async (req, res) => {
   // Check for validation errors
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -513,7 +513,7 @@ router.post('/login', loginValidation, asyncHandler(async (req, res) => {
 // @route   POST /api/auth/refresh
 // @desc    Refresh access token
 // @access  Public
-router.post('/refresh', asyncHandler(async (req, res) => {
+router.post('/refresh', authRateLimit, asyncHandler(async (req, res) => {
   const { refreshToken } = req.body;
 
   if (!refreshToken) {
@@ -645,7 +645,7 @@ router.post('/logout', asyncHandler(async (req, res) => {
 // @route   POST /api/auth/forgot-password
 // @desc    Send password reset email
 // @access  Public
-router.post('/forgot-password', forgotPasswordValidation, asyncHandler(async (req, res) => {
+router.post('/forgot-password', authRateLimit, forgotPasswordValidation, asyncHandler(async (req, res) => {
   // Check for validation errors
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -699,7 +699,7 @@ router.post('/forgot-password', forgotPasswordValidation, asyncHandler(async (re
 // @route   POST /api/auth/reset-password
 // @desc    Reset password with token
 // @access  Public
-router.post('/reset-password', resetPasswordValidation, asyncHandler(async (req, res) => {
+router.post('/reset-password', authRateLimit, resetPasswordValidation, asyncHandler(async (req, res) => {
   // Check for validation errors
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -799,7 +799,7 @@ function checkInMemoryRateLimit(key, maxCount, windowMs, now = Date.now()) {
 // @route   POST /api/auth/forgot-password-otp
 // @desc    Send 6-digit OTP for password reset
 // @access  Public
-router.post('/forgot-password-otp', sendOtpValidation, asyncHandler(async (req, res) => {
+router.post('/forgot-password-otp', authRateLimit, sendOtpValidation, asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     throw validationErrorHandler(errors);
@@ -884,7 +884,7 @@ router.post('/forgot-password-otp', sendOtpValidation, asyncHandler(async (req, 
 // @route   POST /api/auth/verify-reset-otp
 // @desc    Verify OTP and issue short-lived reset token
 // @access  Public
-router.post('/verify-reset-otp', verifyOtpValidation, asyncHandler(async (req, res) => {
+router.post('/verify-reset-otp', authRateLimit, verifyOtpValidation, asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     throw validationErrorHandler(errors);
@@ -1025,7 +1025,7 @@ router.post('/verify-reset-otp', verifyOtpValidation, asyncHandler(async (req, r
 // @route   POST /api/auth/reset-password-otp
 // @desc    Reset password using short-lived token from OTP verification
 // @access  Public
-router.post('/reset-password-otp', resetWithTokenValidation, asyncHandler(async (req, res) => {
+router.post('/reset-password-otp', authRateLimit, resetWithTokenValidation, asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     throw validationErrorHandler(errors);

@@ -18,6 +18,7 @@ const { sendProjectRequestStatusEmail } = require('../services/emailService');
 const User = require('../models/User');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
 const { uploadProjectDocument } = require('../utils/upload');
+const { isSafeHttpUrl } = require('../utils/querySafety');
 const { pickFields } = require('../utils/pickFields');
 
 const PROJECT_REQUEST_WRITABLE_FIELDS = [
@@ -347,9 +348,12 @@ router.get('/:id/document', verifyToken, [param('id').isMongoId().withMessage('I
     }
   }
   
-  // Handle Cloudinary URL documents - redirect to URL
+  // Handle Cloudinary URL documents - redirect only to safe HTTP(S) URLs
   if (projectRequest.document.secureUrl || projectRequest.document.url || projectRequest.document.documentUrl) {
     const documentUrl = projectRequest.document.secureUrl || projectRequest.document.url || projectRequest.document.documentUrl;
+    if (!isSafeHttpUrl(documentUrl)) {
+      return res.status(400).json({ success: false, message: 'Invalid document URL scheme' });
+    }
     return res.redirect(302, documentUrl);
   }
   
@@ -408,10 +412,21 @@ router.post(
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
     
     const payload = { ...req.body, teamLeaderId: req.user.id, submittedBy: req.user.id, submittedAt: new Date(), status: 'pending' };
-    delete payload.isPublic;
-    delete payload.isFeatured;
-    delete payload.projectId;
-    delete payload.sourceProjectRequestId;
+    for (const internalField of [
+      'isPublic',
+      'isFeatured',
+      'projectId',
+      'sourceProjectRequestId',
+      'reviewedBy',
+      'reviewedAt',
+      'reviewNotes',
+      'approvalDate',
+      'rejectionReason',
+      'isDeleted',
+      'auditTrail',
+    ]) {
+      delete payload[internalField];
+    }
     
     // Handle document - supports both Cloudinary (JSON) and local file upload
     if (req.file) {

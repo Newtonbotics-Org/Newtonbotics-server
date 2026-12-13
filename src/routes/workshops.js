@@ -102,7 +102,10 @@ router.get(
     if (status) filter.status = status;
     if (category) filter.category = category;
     if (level) filter.level = level;
-    if (q) filter.title = { $regex: q, $options: 'i' };
+    if (q) {
+      const safeQ = escapeRegex(q);
+      if (safeQ) filter.title = { $regex: safeQ, $options: 'i' };
+    }
     const [items, total] = await Promise.all([
       Workshop.find(filter).limit(limit).skip(skip).sort({ startDate: 1 }),
       Workshop.countDocuments(filter),

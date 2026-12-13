@@ -11,8 +11,10 @@ const {
 } = require('../middleware/errorHandler');
 const { 
   verifyToken, 
-  requireAdmin 
+  requireAdmin,
+  isLabMember,
 } = require('../middleware/auth');
+const { asSafeString } = require('../utils/querySafety');
 const logger = require('../utils/logger');
 const { getAcademicYearStatus, isValidAcademicYearSelection } = require('../services/academicYearService');
 const Project = require('../models/Project');
@@ -218,16 +220,21 @@ router.get('/deactivated', requireAdmin, asyncHandler(async (req, res) => {
 
   applyUserSearchFilter(searchQuery, q);
 
-  if (role) {
-    searchQuery.role = role;
+  const safeRole = asSafeString(role, 50);
+  if (safeRole) {
+    searchQuery.role = safeRole;
   }
 
-  if (department) {
-    searchQuery.department = department;
+  const safeDepartment = asSafeString(department, 100);
+  if (safeDepartment) {
+    searchQuery.department = safeDepartment;
   }
 
-  if (skills && skills.length > 0) {
-    searchQuery.skills = { $in: skills };
+  const safeSkills = (Array.isArray(skills) ? skills : typeof skills === 'string' ? [skills] : [])
+    .map((s) => asSafeString(s, 60))
+    .filter(Boolean);
+  if (safeSkills.length > 0) {
+    searchQuery.skills = { $in: safeSkills };
   }
 
   const users = await User.find(searchQuery)
@@ -268,8 +275,6 @@ router.get('/deactivated', requireAdmin, asyncHandler(async (req, res) => {
         achievements: user.achievements || [],
         socialLinks: user.socialLinks || {},
         currentProjects: user.currentProjects || [],
-        emailVerified: user.emailVerified,
-        lastLogin: user.lastLogin,
         createdAt: user.createdAt,
         updatedAt: user.updatedAt,
         isActive: user.isActive,
@@ -343,8 +348,6 @@ router.get('/deactivated/team-members', requireAdmin, asyncHandler(async (req, r
         achievements: user.achievements || [],
         socialLinks: user.socialLinks || {},
         currentProjects: user.currentProjects || [],
-        emailVerified: user.emailVerified,
-        lastLogin: user.lastLogin,
         createdAt: user.createdAt,
         updatedAt: user.updatedAt,
         isActive: user.isActive,
@@ -401,12 +404,16 @@ router.get('/', requireAdmin, searchValidation, asyncHandler(async (req, res) =>
     searchQuery.role = role;
   }
   
-  if (department) {
-    searchQuery.department = department;
+  const safeDepartment = asSafeString(department, 100);
+  if (safeDepartment) {
+    searchQuery.department = safeDepartment;
   }
   
-  if (skills && skills.length > 0) {
-    searchQuery.skills = { $in: skills };
+  const safeSkills = (Array.isArray(skills) ? skills : typeof skills === 'string' ? [skills] : [])
+    .map((s) => asSafeString(s, 60))
+    .filter(Boolean);
+  if (safeSkills.length > 0) {
+    searchQuery.skills = { $in: safeSkills };
   }
 
   if (pastLeadersOnly === 'true') {
@@ -471,7 +478,13 @@ router.get('/profile', asyncHandler(async (req, res) => {
         isAlumni: getAcademicYearStatus(user).isAlumni,
         academicYearReviewRequired: getAcademicYearStatus(user).academicYearReviewRequired,
         academicStartYear: user.academicStartYear,
-        phone: user.phone,
+        ...(isLabMember(req.user)
+          ? {
+              phone: user.phone,
+              emailVerified: user.emailVerified,
+              lastLogin: user.lastLogin,
+            }
+          : {}),
         profileImageUrl: user.profileImageUrl,
         bio: user.bio,
         skills: user.skills,
@@ -512,12 +525,16 @@ router.get('/club-members', asyncHandler(async (req, res) => {
   
   applyUserSearchFilter(searchQuery, q);
   
-  if (department) {
-    searchQuery.department = department;
+  const safeDepartment = asSafeString(department, 100);
+  if (safeDepartment) {
+    searchQuery.department = safeDepartment;
   }
   
-  if (skills && skills.length > 0) {
-    searchQuery.skills = { $in: skills };
+  const safeSkills = (Array.isArray(skills) ? skills : typeof skills === 'string' ? [skills] : [])
+    .map((s) => asSafeString(s, 60))
+    .filter(Boolean);
+  if (safeSkills.length > 0) {
+    searchQuery.skills = { $in: safeSkills };
   }
 
   // Execute search with club member roles only
@@ -556,15 +573,19 @@ router.get('/club-members', asyncHandler(async (req, res) => {
         isAlumni: getAcademicYearStatus(user).isAlumni,
         academicYearReviewRequired: getAcademicYearStatus(user).academicYearReviewRequired,
         academicStartYear: user.academicStartYear,
-        phone: user.phone,
+        ...(isLabMember(req.user)
+          ? {
+              phone: user.phone,
+              emailVerified: user.emailVerified,
+              lastLogin: user.lastLogin,
+            }
+          : {}),
         profileImageUrl: user.profileImageUrl,
         bio: user.bio,
         skills: user.skills || [],
         achievements: user.achievements || [],
         socialLinks: user.socialLinks || {},
         currentProjects: user.currentProjects || [],
-        emailVerified: user.emailVerified,
-        lastLogin: user.lastLogin,
         createdAt: user.createdAt,
         updatedAt: user.updatedAt
       })),
@@ -674,7 +695,13 @@ router.get('/:id', asyncHandler(async (req, res) => {
         department: user.department,
         yearOfStudy: getAcademicYearStatus(user).yearOfStudy,
         academicStartYear: user.academicStartYear,
-        phone: user.phone,
+        ...(isLabMember(req.user)
+          ? {
+              phone: user.phone,
+              emailVerified: user.emailVerified,
+              lastLogin: user.lastLogin,
+            }
+          : {}),
         profileImageUrl: user.profileImageUrl,
         bio: user.bio,
         skills: user.skills,

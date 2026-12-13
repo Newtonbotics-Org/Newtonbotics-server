@@ -58,7 +58,13 @@ const orderSubmitLimiter = rateLimit({
 });
 
 function getTokenEncryptionKey() {
-  const secret = process.env.JWT_SECRET || 'newtonbotics-fabrication-dev-key';
+  const secret = process.env.FABRICATION_TOKEN_SECRET || process.env.JWT_SECRET;
+  if (!secret) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('JWT_SECRET or FABRICATION_TOKEN_SECRET must be configured in production');
+    }
+    return crypto.createHash('sha256').update('newtonbotics-fabrication-dev-key').digest();
+  }
   return crypto.createHash('sha256').update(secret).digest();
 }
 

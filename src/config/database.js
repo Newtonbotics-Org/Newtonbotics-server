@@ -182,14 +182,19 @@ const disconnectDB = async () => {
 };
 
 const getConnectionStatus = () => {
+  const isProd = process.env.NODE_ENV === 'production';
   return {
     isConnected: isDbReady() || isConnected,
     readyState: mongoose.connection.readyState,
-    host: mongoose.connection.host || 'Not connected',
-    port: mongoose.connection.port || 'Not connected',
-    name: mongoose.connection.name || 'Not connected',
+    ...(isProd
+      ? {}
+      : {
+          host: mongoose.connection.host || 'Not connected',
+          port: mongoose.connection.port || 'Not connected',
+          name: mongoose.connection.name || 'Not connected',
+          lastError: lastConnectionError,
+        }),
     hasMongoURI: !!process.env.MONGODB_URI,
-    lastError: lastConnectionError,
   };
 };
 

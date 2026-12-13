@@ -35,6 +35,9 @@ const verifyToken = async (req, res, next) => {
 
     // Verify token
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (decoded.type && decoded.type !== 'access') {
+      return next(authenticationErrorHandler('Invalid token type'));
+    }
     
     // Check if user still exists
     const user = await User.findById(decoded.sub).select('-passwordHash');
@@ -123,6 +126,9 @@ const optionalAuth = async (req, res, next) => {
 
     // Verify token
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (decoded.type && decoded.type !== 'access') {
+      return next();
+    }
     
     // Check if user exists and is active
     const user = await User.findById(decoded.sub).select('-passwordHash');
@@ -470,7 +476,9 @@ const authRateLimit = require('express-rate-limit')({
   standardHeaders: true,
   legacyHeaders: false,
   // Skip rate limiting if disabled via environment variable
-  skip: (_req) => process.env.DISABLE_AUTH_RATE_LIMIT === 'true',
+  skip: (_req) =>
+    process.env.DISABLE_AUTH_RATE_LIMIT === 'true' ||
+    (process.env.NODE_ENV === 'test' && process.env.TEST_AUTH_RATE_LIMIT !== 'true'),
 });
 
 module.exports = {
