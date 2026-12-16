@@ -5,6 +5,12 @@ const projectSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'ProjectRequest'
   },
+  requestType: {
+    type: String,
+    enum: ['project', 'startup'],
+    default: 'project',
+    index: true
+  },
   title: {
     type: String,
     required: [true, 'Project title is required'],
@@ -440,6 +446,10 @@ projectSchema.virtual('teamSize').get(function() {
 });
 
 // Indexes for performance
+projectSchema.index(
+  { sourceProjectRequestId: 1 },
+  { unique: true, partialFilterExpression: { sourceProjectRequestId: { $type: 'objectId' } } }
+);
 projectSchema.index({ title: 1 });
 projectSchema.index({ status: 1 });
 projectSchema.index({ category: 1 });

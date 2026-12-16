@@ -1,7 +1,26 @@
 const mongoose = require('mongoose');
 
+const stageDecisionSchema = new mongoose.Schema(
+  {
+    status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
+    decidedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    decidedByName: { type: String, maxlength: 200, trim: true },
+    role: { type: String, maxlength: 60, trim: true },
+    decidedAt: { type: Date },
+    reason: { type: String, maxlength: 1000, trim: true },
+  },
+  { _id: false }
+);
+
 const projectRequestSchema = new mongoose.Schema(
   {
+    requestType: {
+      type: String,
+      enum: ['project', 'startup'],
+      required: true,
+      default: 'project',
+      index: true,
+    },
     title: { type: String, required: true, maxlength: 255, trim: true, index: true },
     description: { type: String, required: true, maxlength: 5000 },
     category: { type: String, maxlength: 100, trim: true },
@@ -46,7 +65,48 @@ const projectRequestSchema = new mongoose.Schema(
       uploadedAt: { type: Date }
     },
     mentorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', index: true },
-    status: { type: String, enum: ['pending', 'under_review', 'approved', 'rejected', 'on_hold'], default: 'pending', index: true },
+    status: {
+      type: String,
+      enum: [
+        'pending_project_manager',
+        'pending_finance_and_inventory',
+        'pending_presidential_approval',
+        'approved',
+        'rejected',
+        'pending',
+        'under_review',
+        'on_hold',
+      ],
+      default: 'pending_project_manager',
+      index: true,
+    },
+    currentStage: { type: Number, enum: [1, 2, 3, null], default: 1, index: true },
+    approvals: {
+      projectManager: { type: stageDecisionSchema, default: () => ({ status: 'pending' }) },
+      financeManager: { type: stageDecisionSchema, default: () => ({ status: 'pending' }) },
+      inventoryManager: { type: stageDecisionSchema, default: () => ({ status: 'pending' }) },
+      labPresident: { type: stageDecisionSchema, default: () => ({ status: 'pending' }) },
+      labVicePresident: { type: stageDecisionSchema, default: () => ({ status: 'pending' }) },
+    },
+    rejection: {
+      rejectedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      rejectedByName: { type: String, maxlength: 200, trim: true },
+      rejectedByRole: { type: String, maxlength: 60, trim: true },
+      stage: { type: Number, enum: [1, 2, 3] },
+      reason: { type: String, maxlength: 1000, trim: true },
+      rejectedAt: { type: Date },
+    },
+    approvalHistory: [
+      {
+        stage: { type: Number, enum: [1, 2, 3], required: true },
+        role: { type: String, required: true, maxlength: 60 },
+        action: { type: String, enum: ['approved', 'rejected'], required: true },
+        decidedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+        decidedByName: { type: String, maxlength: 200, trim: true },
+        decidedAt: { type: Date, default: Date.now },
+        reason: { type: String, maxlength: 1000, trim: true },
+      },
+    ],
     submittedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     submittedAt: { type: Date, default: Date.now, index: true },
     reviewedAt: { type: Date },
@@ -91,7 +151,7 @@ const projectRequestSchema = new mongoose.Schema(
     // Audit trail for tracking all changes
     auditTrail: [
       {
-        action: { type: String, required: true, enum: ['created', 'updated', 'approved', 'rejected', 'status_changed', 'deleted'] },
+        action: { type: String, required: true, enum: ['created', 'updated', 'stage_approved', 'approved', 'rejected', 'status_changed', 'deleted'] },
         performedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
         performedAt: { type: Date, default: Date.now },
         changes: {

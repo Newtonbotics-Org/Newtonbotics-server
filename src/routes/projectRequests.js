@@ -3,18 +3,29 @@ const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
 const { verifyToken, requireAdminPageAccess, hasAdminPagePermission } = require('../middleware/auth');
 
+const {
+  REQUEST_TYPES,
+  WORKFLOW_STATUSES,
+  getUserApprovalRoles,
+  getActionableRolesForRequest,
+  approveProjectRequestStage,
+  rejectProjectRequestStage,
+  notifyOnRequestSubmitted,
+} = require('../services/projectApprovalService');
+
 const requireProjectRequestApprover = (req, _res, next) => {
   if (!req.user) {
     return next(authorizationErrorHandler('Authentication required'));
   }
-  if (['mentor', 'researcher'].includes(req.user.role) || hasAdminPagePermission(req.user, 'project_requests')) {
+  if (
+    getUserApprovalRoles(req.user).length > 0 ||
+    hasAdminPagePermission(req.user, 'project_requests')
+  ) {
     return next();
   }
   return next(authorizationErrorHandler('Access denied for project request approval'));
 };
 const ProjectRequest = require('../models/ProjectRequest');
-const Project = require('../models/Project');
-const { sendProjectRequestStatusEmail } = require('../services/emailService');
 const User = require('../models/User');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
 const { uploadProjectDocument } = require('../utils/upload');
@@ -22,6 +33,7 @@ const { isSafeHttpUrl } = require('../utils/querySafety');
 const { pickFields } = require('../utils/pickFields');
 
 const PROJECT_REQUEST_WRITABLE_FIELDS = [
+  'requestType',
   'title',
   'description',
   'teamSize',
@@ -51,11 +63,11 @@ const PROJECT_REQUEST_WRITABLE_FIELDS = [
 
 const PROJECT_REQUEST_ADMIN_WRITABLE_FIELDS = [
   ...PROJECT_REQUEST_WRITABLE_FIELDS,
-  'status',
   'reviewNotes',
 ];
 
 const projectRequestFieldValidators = [
+  body('requestType').optional().isIn(REQUEST_TYPES).withMessage('Request type must be either project or startup'),
   body('title').optional().isString().isLength({ min: 5, max: 255 }),
   body('description').optional().isString().isLength({ min: 20, max: 5000 }),
   body('teamSize').optional().isInt({ min: 1, max: 20 }).toInt(),
@@ -112,6 +124,12 @@ const projectRequestFieldValidators = [
 ];
 const projectRequestCreateValidators = [
   ...projectRequestFieldValidators,
+  body('requestType')
+    .exists()
+    .withMessage('Request type (project or startup) is required')
+    .bail()
+    .isIn(REQUEST_TYPES)
+    .withMessage('Request type must be either project or startup'),
   body('title').exists().withMessage('Title is required').bail().isString().isLength({ min: 5, max: 255 }),
   body('description').exists().withMessage('Description is required').bail().isString().isLength({ min: 20, max: 5000 }),
   body('teamSize').exists().withMessage('Team size is required').bail().isInt({ min: 1, max: 20 }).toInt(),
@@ -134,7 +152,12 @@ const projectRequestCreateValidators = [
 const hasMentorOrAdminAccess = (user) => {
   if (!user) return false;
   const userPermissions = user.permissions || [];
-  return ['mentor', 'researcher', 'admin'].includes(user.role) || userPermissions.includes('system:admin');
+  return (
+    ['mentor', 'researcher', 'admin'].includes(user.role) ||
+    userPermissions.includes('system:admin') ||
+    hasAdminPagePermission(user, 'project_requests') ||
+    getUserApprovalRoles(user).length > 0
+  );
 };
 
 const getRefId = (ref) => (ref && typeof ref === 'object' && ref._id ? ref._id : ref);
@@ -149,7 +172,21 @@ router.get(
   '/',
   verifyToken,
   [
-    query('status').optional().isIn(['pending', 'under_review', 'approved', 'rejected', 'on_hold']),
+    query('status')
+      .optional()
+      .isIn([
+        'pending_project_manager',
+        'pending_finance_and_inventory',
+        'pending_presidential_approval',
+        'approved',
+        'rejected',
+        'pending',
+        'under_review',
+        'on_hold',
+      ]),
+    query('requestType').optional().isIn(REQUEST_TYPES),
+    query('stage').optional().isIn(['1', '2', '3']),
+    query('pendingMyApproval').optional().isIn(['true', 'false']),
     query('mentorId').optional().isString(),
     query('submittedBy').optional().isString(),
     query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
@@ -158,7 +195,7 @@ router.get(
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
-    const { status, mentorId, submittedBy, limit = 20, skip = 0 } = req.query;
+    const { status, requestType, stage, pendingMyApproval, mentorId, submittedBy, limit = 20, skip = 0 } = req.query;
     const isMentorOrHigher = hasMentorOrAdminAccess(req.user);
 
     if (!isMentorOrHigher && submittedBy && String(submittedBy) !== String(req.user.id)) {
@@ -167,11 +204,37 @@ router.get(
 
     const filter = { isDeleted: { $ne: true } }; // Exclude soft-deleted records
     if (status) filter.status = status;
+    if (requestType) filter.requestType = requestType;
+    if (stage) filter.currentStage = Number(stage);
     if (mentorId) filter.mentorId = mentorId;
     if (isMentorOrHigher) {
       if (submittedBy) filter.submittedBy = submittedBy;
     } else {
       filter.submittedBy = req.user.id;
+    }
+
+    if (pendingMyApproval === 'true') {
+      const allCandidates = await ProjectRequest.find(filter)
+        .populate('submittedBy', 'firstName lastName email role')
+        .populate('mentorId', 'firstName lastName email role')
+        .populate('teamLeaderId', 'firstName lastName email role')
+        .sort({ submittedAt: -1 });
+      const actionable = allCandidates.filter(
+        (item) => getActionableRolesForRequest(item, req.user).length > 0
+      );
+      const paged = actionable.slice(skip, skip + limit);
+      return res.json({
+        success: true,
+        data: {
+          items: paged,
+          pagination: {
+            total: actionable.length,
+            limit,
+            skip,
+            hasMore: actionable.length > skip + paged.length,
+          },
+        },
+      });
     }
 
     const [items, total] = await Promise.all([
@@ -192,17 +255,28 @@ router.get(
 // @desc    Get current user's project requests
 // @access  Private
 router.get('/my-requests', verifyToken, [
-  query('status').optional().isIn(['pending', 'under_review', 'approved', 'rejected', 'on_hold']),
+  query('status').optional().isIn([
+    'pending_project_manager',
+    'pending_finance_and_inventory',
+    'pending_presidential_approval',
+    'approved',
+    'rejected',
+    'pending',
+    'under_review',
+    'on_hold',
+  ]),
+  query('requestType').optional().isIn(REQUEST_TYPES),
   query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
   query('skip').optional().isInt({ min: 0 }).toInt(),
 ], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) throw validationErrorHandler(errors);
   
-  const { status, limit = 20, skip = 0 } = req.query;
+  const { status, requestType, limit = 20, skip = 0 } = req.query;
   const filter = { submittedBy: req.user.id, isDeleted: { $ne: true } }; // Exclude soft-deleted records
   
   if (status) filter.status = status;
+  if (requestType) filter.requestType = requestType;
   
   const [items, total] = await Promise.all([
     ProjectRequest.find(filter)
@@ -411,7 +485,22 @@ router.post(
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
     
-    const payload = { ...req.body, teamLeaderId: req.user.id, submittedBy: req.user.id, submittedAt: new Date(), status: 'pending' };
+    const payload = {
+      ...req.body,
+      requestType: req.body.requestType,
+      teamLeaderId: req.user.id,
+      submittedBy: req.user.id,
+      submittedAt: new Date(),
+      status: WORKFLOW_STATUSES.STAGE_1,
+      currentStage: 1,
+      approvals: {
+        projectManager: { status: 'pending' },
+        financeManager: { status: 'pending' },
+        inventoryManager: { status: 'pending' },
+        labPresident: { status: 'pending' },
+        labVicePresident: { status: 'pending' },
+      },
+    };
     for (const internalField of [
       'isPublic',
       'isFeatured',
@@ -422,6 +511,8 @@ router.post(
       'reviewNotes',
       'approvalDate',
       'rejectionReason',
+      'rejection',
+      'approvalHistory',
       'isDeleted',
       'auditTrail',
     ]) {
@@ -546,6 +637,7 @@ router.post(
       newValue: 'Project request created'
     }, 'Initial project request submission', req);
     await created.save();
+    await notifyOnRequestSubmitted(created);
     
     res.status(201).json({ success: true, message: 'Project request created', data: { item: created } });
   })
@@ -604,10 +696,12 @@ router.put('/:id', verifyToken, [param('id').isMongoId().withMessage('Invalid pr
     
     // Track changes for audit trail
     const changes = [];
-    if (!isAdmin && req.body.status !== undefined && req.body.status !== projectRequest.status) {
-      throw validationErrorHandler({
-        array: () => [{ msg: 'Only administrators can change project request status via update' }],
-      });
+    for (const protectedField of ['status', 'currentStage', 'approvals', 'rejection', 'approvalHistory', 'projectId']) {
+      if (req.body[protectedField] !== undefined) {
+        throw authorizationErrorHandler(
+          `Direct modification of "${protectedField}" is forbidden. Use the multi-stage approval endpoints.`
+        );
+      }
     }
     const allowedFields = isAdmin
       ? PROJECT_REQUEST_ADMIN_WRITABLE_FIELDS
@@ -770,107 +864,42 @@ router.put('/:id', verifyToken, [param('id').isMongoId().withMessage('Invalid pr
   })
 );
 
-router.post('/:id/approve', verifyToken, requireProjectRequestApprover, [param('id').isMongoId().withMessage('Invalid project request ID')], asyncHandler(async (req, res) => {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) throw validationErrorHandler(errors);
-  const session = await ProjectRequest.startSession();
-  let approvedRequest;
-  let createdProject;
-  let alreadyApproved = false;
+router.post(
+  '/:id/approve',
+  verifyToken,
+  requireProjectRequestApprover,
+  [
+    param('id').isMongoId().withMessage('Invalid project request ID'),
+    body('role').optional().isString().trim(),
+    body('reason').optional().isString().trim().isLength({ max: 1000 }),
+  ],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) throw validationErrorHandler(errors);
 
-  try {
-    await session.withTransaction(async () => {
-      const projectRequest = await ProjectRequest.findById(req.params.id).session(session);
-      if (!projectRequest) throw notFoundErrorHandler('ProjectRequest');
-
-      if (projectRequest.status === 'approved') {
-        alreadyApproved = true;
-        createdProject = projectRequest.projectId
-          ? await Project.findById(projectRequest.projectId).session(session)
-          : await Project.findOne({ sourceProjectRequestId: projectRequest._id }).session(session);
-        approvedRequest = projectRequest;
-        return;
-      }
-
-      const teamMembers = await Promise.all(projectRequest.teamMembers.map(async (member) => {
-        const user = await User.findById(member.userId).session(session);
-        if (!user) throw new Error(`Team member ${member.userId} was not found`);
-        return {
-          userId: member.userId,
-          userName: `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.email,
-          role: member.proposedRole,
-          skills: member.skills,
-          responsibilities: member.responsibilities,
-          contribution: member.contribution,
-          timeCommitment: { hoursPerWeek: member.availabilityHoursPerWeek }
-        };
-      }));
-
-      const project = new Project({
-        sourceProjectRequestId: projectRequest._id,
-        title: projectRequest.title,
-        description: projectRequest.description,
-        category: projectRequest.category,
-        status: projectRequest.projectStatus || 'upcoming',
-        priority: projectRequest.priority || 'medium',
-        difficulty: projectRequest.difficulty || 'intermediate',
-        startDate: projectRequest.startDate,
-        endDate: projectRequest.endDate,
-        budget: projectRequest.budget ?? projectRequest.budgetEstimate,
-        estimatedHours: projectRequest.estimatedHours,
-        teamLeaderId: projectRequest.submittedBy,
-        mentorId: projectRequest.mentorId,
-        imageUrl: projectRequest.imageUrl,
-        videoUrl: projectRequest.videoUrl,
-        githubUrl: projectRequest.githubUrl,
-        documentationUrl: projectRequest.documentationUrl,
-        achievements: projectRequest.achievements,
-        tags: projectRequest.tags,
-        teamMembers,
-        allTeamMembers: teamMembers.map((member) => ({
-          userId: member.userId,
-          name: member.userName,
-          role: member.role,
-          contribution: member.contribution,
-        }))
-      });
-      await project.save({ session });
-
-      const oldStatus = projectRequest.status;
-      projectRequest.status = 'approved';
-      projectRequest.projectId = project._id;
-      projectRequest.approvalDate = new Date();
-      projectRequest.reviewedAt = projectRequest.approvalDate;
-      projectRequest.reviewedBy = req.user.id;
-      projectRequest.addAuditEntry('approved', req.user.id, {
-        field: 'status',
-        oldValue: oldStatus,
-        newValue: 'approved'
-      }, req.body.reason || 'Project request approved', req);
-      await projectRequest.save({ session });
-
-      approvedRequest = projectRequest;
-      createdProject = project;
+    const outcome = await approveProjectRequestStage({
+      requestId: req.params.id,
+      user: req.user,
+      requestedRole: req.body?.role,
+      reason: req.body?.reason,
+      req,
     });
-  } finally {
-    await session.endSession();
-  }
 
-  if (!alreadyApproved) {
-    try {
-      const submitter = await User.findById(approvedRequest.submittedBy);
-      await sendProjectRequestStatusEmail({ request: approvedRequest.toObject(), newStatus: 'approved', recipientEmail: submitter?.email });
-    } catch (_) {
-      /* best-effort approval email */
-    }
-  }
-
-  res.json({
-    success: true,
-    message: alreadyApproved ? 'Request was already approved' : 'Request approved and project created',
-    data: { request: approvedRequest, project: createdProject }
-  });
-}));
+    res.json({
+      success: true,
+      message: outcome.isFinalApproval
+        ? 'All approvals complete — request approved and published'
+        : `${outcome.roleLabel} approved Stage ${outcome.stage}`,
+      data: {
+        request: outcome.request,
+        project: outcome.project,
+        stage: outcome.stage,
+        nextStatus: outcome.nextStatus,
+        isFinalApproval: outcome.isFinalApproval,
+      },
+    });
+  })
+);
 
 router.post(
   '/:id/reject',
@@ -878,36 +907,38 @@ router.post(
   requireProjectRequestApprover,
   [
     param('id').isMongoId().withMessage('Invalid project request ID'),
-    body('reason').optional().isString().trim().isLength({ max: 1000 }),
+    body('role').optional().isString().trim(),
+    body('reason')
+      .exists()
+      .withMessage('Rejection reason is required')
+      .bail()
+      .isString()
+      .trim()
+      .isLength({ min: 3, max: 1000 })
+      .withMessage('Rejection reason must be between 3 and 1000 characters'),
   ],
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
-    const pr = await ProjectRequest.findById(req.params.id);
-  if (!pr) return res.status(404).json({ success: false, message: 'Request not found' });
-  
-  const oldStatus = pr.status;
-  pr.status = 'rejected';
-  pr.reviewedAt = new Date();
-  pr.reviewNotes = req.body?.reason;
-  
-  // Add audit trail entry for rejection
-  pr.addAuditEntry('rejected', req.user.id, {
-    field: 'status',
-    oldValue: oldStatus,
-    newValue: 'rejected'
-  }, req.body?.reason || 'Project request rejected', req);
-  
-  await pr.save();
-  
-  try {
-    const submitter = await User.findById(pr.submittedBy);
-    await sendProjectRequestStatusEmail({ request: pr.toObject(), newStatus: 'rejected', recipientEmail: submitter?.email });
-  } catch (_) {
-    /* best-effort rejection email */
-  }
-  res.json({ success: true, message: 'Request rejected', data: { request: pr } });
-}));
+
+    const outcome = await rejectProjectRequestStage({
+      requestId: req.params.id,
+      user: req.user,
+      requestedRole: req.body?.role,
+      reason: req.body?.reason,
+      req,
+    });
+
+    res.json({
+      success: true,
+      message: `Request rejected at Stage ${outcome.stage} by ${outcome.roleLabel}`,
+      data: {
+        request: outcome.request,
+        stage: outcome.stage,
+      },
+    });
+  })
+);
 
 // @route   DELETE /api/project-requests/:id
 // @desc    Delete project request (owner or admin)
