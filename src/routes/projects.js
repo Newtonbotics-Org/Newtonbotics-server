@@ -88,6 +88,7 @@ router.get(
   [
     query('q').optional().isString().isLength({ min: 1, max: 200 }),
     query('status').optional().isIn(['upcoming', 'ongoing', 'completed', 'on_hold']),
+    query('requestType').optional().isIn(['project', 'startup']),
     query('category').optional().isString().isLength({ min: 1, max: 100 }),
     query('mentorId').optional().isString(),
     query('teamLeaderId').optional().isString(),
@@ -104,6 +105,7 @@ router.get(
     const {
       q,
       status,
+      requestType,
       category,
       mentorId,
       teamLeaderId,
@@ -117,6 +119,7 @@ router.get(
     const filter = req.user?.role === 'admin' ? {} : { isPublic: true };
     if (q) filter.$text = { $search: q };
     if (status) filter.status = status;
+    if (requestType) filter.requestType = requestType;
     if (category) filter.category = category;
     if (mentorId && ensureObjectId(mentorId)) filter.mentorId = ensureObjectId(mentorId);
     if (teamLeaderId && ensureObjectId(teamLeaderId)) filter.teamLeaderId = ensureObjectId(teamLeaderId);

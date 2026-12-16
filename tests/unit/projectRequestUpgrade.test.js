@@ -1,5 +1,6 @@
 const express = require('express');
 const request = require('supertest');
+const mongoose = require('mongoose');
 const { errorHandler } = require('../../src/middleware/errorHandler');
 const ProjectRequest = require('../../src/models/ProjectRequest');
 const Project = require('../../src/models/Project');
@@ -8,7 +9,11 @@ const User = require('../../src/models/User');
 jest.mock('../../src/middleware/auth', () => {
   const verifyToken = (req, res, next) => {
     if (!req.headers.authorization) return res.status(401).json({ success: false });
-    req.user = { id: '507f1f77bcf86cd799439012', role: req.headers['x-test-role'] || 'team_member' };
+    const subroles = String(req.headers['x-test-subroles'] || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    req.user = { id: '507f1f77bcf86cd799439012', role: req.headers['x-test-role'] || 'team_member', subroles };
     next();
   };
   const requireMentor = (req, res, next) => {
@@ -21,6 +26,8 @@ jest.mock('../../src/middleware/auth', () => {
 jest.mock('../../src/models/ProjectRequest', () => ({
   create: jest.fn(),
   findById: jest.fn(),
+  findOne: jest.fn(),
+  findOneAndUpdate: jest.fn(),
   startSession: jest.fn(),
 }));
 
@@ -35,7 +42,11 @@ jest.mock('../../src/models/Project', () => {
   return Project;
 });
 
-jest.mock('../../src/models/User', () => ({ findById: jest.fn() }));
+jest.mock('../../src/models/User', () => ({
+  findById: jest.fn(),
+  find: jest.fn(() => ({ select: () => ({ lean: jest.fn().mockResolvedValue([]) }) })),
+}));
+jest.mock('../../src/services/notificationService', () => ({ createAndSendNotification: jest.fn().mockResolvedValue({ success: true }) }));
 jest.mock('../../src/services/emailService', () => ({ sendProjectRequestStatusEmail: jest.fn() }));
 jest.mock('../../src/utils/upload', () => ({ uploadProjectDocument: (_req, _res, next) => next() }));
 
@@ -87,6 +98,7 @@ describe('project request upgrade API', () => {
       .post('/project-requests')
       .set('Authorization', 'Bearer test-token')
       .send({
+        requestType: 'project',
         title: 'Robotics arm project',
         description: 'Build and test a small robotic arm for laboratory tasks.',
         teamSize: 1,
@@ -107,11 +119,12 @@ describe('project request upgrade API', () => {
 
     expect(response.status).toBe(201);
     expect(ProjectRequest.create).toHaveBeenCalledWith(expect.objectContaining({
+      requestType: 'project',
       category: 'Robotics',
       projectStatus: 'upcoming',
       budget: 1200,
       estimatedHours: 80,
-      status: 'pending',
+      status: 'pending_project_manager',
     }));
     expect(ProjectRequest.create.mock.calls[0][0]).not.toHaveProperty('isPublic');
     expect(ProjectRequest.create.mock.calls[0][0]).not.toHaveProperty('isFeatured');
@@ -128,6 +141,7 @@ describe('project request upgrade API', () => {
       .post('/project-requests')
       .set('Authorization', 'Bearer test-token')
       .send({
+        requestType: 'project',
         title: 'Robotics arm project',
         description: 'Build and test a small robotic arm for laboratory tasks.',
         teamSize: 2,
@@ -192,7 +206,7 @@ describe('project request upgrade API', () => {
       .set('Authorization', 'Bearer test-token')
       .send({ status: 'approved' });
 
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(403);
     expect(projectRequest.status).toBe('pending');
     expect(projectRequest.save).not.toHaveBeenCalled();
   });
@@ -226,9 +240,18 @@ describe('project request upgrade API', () => {
     expect(projectRequest).not.toHaveProperty('isFeatured');
   });
 
-  it('creates and links one project when a request is approved', async () => {
-    const projectRequest = makeRequest();
+  it('creates and links one project when final Stage 3 approval completes', async () => {
+    const projectRequest = makeRequest('pending_presidential_approval');
+    projectRequest.currentStage = 3;
+    projectRequest.requestType = 'project';
     projectRequest.submittedBy = '507f1f77bcf86cd799439014';
+    projectRequest.approvals = {
+      projectManager: { status: 'approved' },
+      financeManager: { status: 'approved' },
+      inventoryManager: { status: 'approved' },
+      labPresident: { status: 'approved' },
+      labVicePresident: { status: 'pending' },
+    };
     delete projectRequest.teamLeaderId;
     const teamMemberId = '507f1f77bcf86cd799439013';
     projectRequest.teamMembers = [{
@@ -243,13 +266,19 @@ describe('project request upgrade API', () => {
       ? { session: jest.fn().mockResolvedValue({ firstName: 'Ada', lastName: 'Lovelace', email: 'ada@example.test' }) }
       : Promise.resolve(null));
     const session = { withTransaction: jest.fn(callback => callback()), endSession: jest.fn() };
-    ProjectRequest.startSession.mockResolvedValue(session);
-    ProjectRequest.findById.mockReturnValue({ session: jest.fn().mockResolvedValue(projectRequest) });
+    jest.spyOn(mongoose, 'startSession').mockResolvedValueOnce(session);
+    ProjectRequest.findOne.mockReturnValue({ session: jest.fn().mockResolvedValue(projectRequest) });
+    Project.findOne.mockReturnValue({ session: jest.fn().mockResolvedValue(null) });
+    ProjectRequest.findOneAndUpdate.mockImplementation(async (_filter, update) => {
+      if (update.$set) Object.assign(projectRequest, update.$set);
+      return projectRequest;
+    });
 
     const response = await request(createApp())
       .post('/project-requests/507f1f77bcf86cd799439088/approve')
       .set('Authorization', 'Bearer test-token')
-      .set('x-test-role', 'admin');
+      .set('x-test-role', 'team_member')
+      .set('x-test-subroles', 'lab_vice_president');
 
     expect(response.status).toBe(200);
     expect(Project).toHaveBeenCalledWith(expect.objectContaining({
@@ -274,34 +303,43 @@ describe('project request upgrade API', () => {
     }));
     expect(projectRequest.status).toBe('approved');
     expect(projectRequest.projectId).toBe('507f1f77bcf86cd799439099');
-    expect(projectRequest.save).toHaveBeenCalledWith({ session });
     expect(session.endSession).toHaveBeenCalled();
     expect(response.body.data.project._id).toBe('507f1f77bcf86cd799439099');
   });
 
-  it('returns the linked project without creating another on repeated approval', async () => {
+  it('rejects repeated approval on already-approved request without creating another project', async () => {
     const existingProject = { _id: '507f1f77bcf86cd799439099' };
     const projectRequest = { ...makeRequest('approved'), projectId: existingProject._id };
     const session = { withTransaction: jest.fn(callback => callback()), endSession: jest.fn() };
-    ProjectRequest.startSession.mockResolvedValue(session);
-    ProjectRequest.findById.mockReturnValue({ session: jest.fn().mockResolvedValue(projectRequest) });
-    Project.findById.mockReturnValue({ session: jest.fn().mockResolvedValue(existingProject) });
+    jest.spyOn(mongoose, 'startSession').mockResolvedValueOnce(session);
+    ProjectRequest.findOne.mockReturnValue({ session: jest.fn().mockResolvedValue(projectRequest) });
 
     const response = await request(createApp())
       .post('/project-requests/507f1f77bcf86cd799439088/approve')
       .set('Authorization', 'Bearer test-token')
-      .set('x-test-role', 'admin');
+      .set('x-test-role', 'team_member')
+      .set('x-test-subroles', 'lab_vice_president');
 
-    expect(response.status).toBe(200);
-    expect(response.body.message).toMatch(/already approved/i);
+    expect(response.status).toBe(409);
     expect(Project).not.toHaveBeenCalled();
   });
 
-  it('does not mark a request approved when project creation fails', async () => {
-    const projectRequest = makeRequest();
+  it('does not leave request approved when project creation fails', async () => {
+    const projectRequest = makeRequest('pending_presidential_approval');
+    projectRequest.currentStage = 3;
+    projectRequest.submittedBy = '507f1f77bcf86cd799439014';
+    projectRequest.approvals = {
+      projectManager: { status: 'approved' },
+      financeManager: { status: 'approved' },
+      inventoryManager: { status: 'approved' },
+      labPresident: { status: 'approved' },
+      labVicePresident: { status: 'pending' },
+    };
     const session = { withTransaction: jest.fn(callback => callback()), endSession: jest.fn() };
-    ProjectRequest.startSession.mockResolvedValue(session);
-    ProjectRequest.findById.mockReturnValue({ session: jest.fn().mockResolvedValue(projectRequest) });
+    jest.spyOn(mongoose, 'startSession').mockResolvedValueOnce(session);
+    ProjectRequest.findOne.mockReturnValue({ session: jest.fn().mockResolvedValue(projectRequest) });
+    Project.findOne.mockReturnValue({ session: jest.fn().mockResolvedValue(null) });
+    ProjectRequest.findOneAndUpdate.mockResolvedValue(projectRequest);
     Project.mockImplementationOnce(function failingProject(data) {
       Object.assign(this, data);
       this.save = jest.fn().mockRejectedValue(new Error('Project validation failed'));
@@ -310,11 +348,11 @@ describe('project request upgrade API', () => {
     const response = await request(createApp())
       .post('/project-requests/507f1f77bcf86cd799439088/approve')
       .set('Authorization', 'Bearer test-token')
-      .set('x-test-role', 'admin');
+      .set('x-test-role', 'team_member')
+      .set('x-test-subroles', 'lab_vice_president');
 
     expect(response.status).toBe(500);
-    expect(projectRequest.status).toBe('pending');
-    expect(projectRequest.save).not.toHaveBeenCalled();
+    expect(projectRequest.status).toBe('pending_presidential_approval');
     expect(session.endSession).toHaveBeenCalled();
   });
 });
