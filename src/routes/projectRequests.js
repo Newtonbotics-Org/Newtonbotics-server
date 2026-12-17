@@ -187,6 +187,7 @@ router.get(
     query('requestType').optional().isIn(REQUEST_TYPES),
     query('stage').optional().isIn(['1', '2', '3']),
     query('pendingMyApproval').optional().isIn(['true', 'false']),
+    query('search').optional().isString().trim().isLength({ max: 200 }),
     query('mentorId').optional().isString(),
     query('submittedBy').optional().isString(),
     query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
@@ -195,30 +196,66 @@ router.get(
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) throw validationErrorHandler(errors);
-    const { status, requestType, stage, pendingMyApproval, mentorId, submittedBy, limit = 20, skip = 0 } = req.query;
+    const { status, requestType, stage, pendingMyApproval, search, mentorId, submittedBy, limit = 20, skip = 0 } = req.query;
     const isMentorOrHigher = hasMentorOrAdminAccess(req.user);
 
     if (!isMentorOrHigher && submittedBy && String(submittedBy) !== String(req.user.id)) {
       throw authorizationErrorHandler('Access denied. You can only view your own project requests or need mentor+ privileges');
     }
 
-    const filter = { isDeleted: { $ne: true } }; // Exclude soft-deleted records
+    const baseScope = { isDeleted: { $ne: true } }; // Exclude soft-deleted records
+    if (isMentorOrHigher) {
+      if (submittedBy) baseScope.submittedBy = submittedBy;
+    } else {
+      baseScope.submittedBy = req.user.id;
+    }
+
+    const filter = { ...baseScope };
     if (status) filter.status = status;
     if (requestType) filter.requestType = requestType;
     if (stage) filter.currentStage = Number(stage);
     if (mentorId) filter.mentorId = mentorId;
-    if (isMentorOrHigher) {
-      if (submittedBy) filter.submittedBy = submittedBy;
-    } else {
-      filter.submittedBy = req.user.id;
+    if (search) {
+      const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      filter.$or = [{ title: regex }, { description: regex }];
     }
 
+    const computeStats = async () => {
+      const [
+        totalCount,
+        pendingProjectManager,
+        pendingFinanceAndInventory,
+        pendingPresidentialApproval,
+        approved,
+        rejected,
+      ] = await Promise.all([
+        ProjectRequest.countDocuments(baseScope),
+        ProjectRequest.countDocuments({ ...baseScope, status: { $in: ['pending_project_manager', 'pending', 'under_review'] } }),
+        ProjectRequest.countDocuments({ ...baseScope, status: 'pending_finance_and_inventory' }),
+        ProjectRequest.countDocuments({ ...baseScope, status: 'pending_presidential_approval' }),
+        ProjectRequest.countDocuments({ ...baseScope, status: 'approved' }),
+        ProjectRequest.countDocuments({ ...baseScope, status: 'rejected' }),
+      ]);
+      return {
+        total: totalCount,
+        pendingProjectManager,
+        pendingFinanceAndInventory,
+        pendingPresidentialApproval,
+        approved,
+        rejected,
+      };
+    };
+
     if (pendingMyApproval === 'true') {
-      const allCandidates = await ProjectRequest.find(filter)
-        .populate('submittedBy', 'firstName lastName email role')
-        .populate('mentorId', 'firstName lastName email role')
-        .populate('teamLeaderId', 'firstName lastName email role')
-        .sort({ submittedAt: -1 });
+      const [allCandidates, stats] = await Promise.all([
+        ProjectRequest.find(filter)
+          .populate('submittedBy', 'firstName lastName email role')
+          .populate('mentorId', 'firstName lastName email role')
+          .populate('teamLeaderId', 'firstName lastName email role')
+          .sort({ submittedAt: -1 }),
+        computeStats(),
+      ]);
       const actionable = allCandidates.filter(
         (item) => getActionableRolesForRequest(item, req.user).length > 0
       );
@@ -227,6 +264,7 @@ router.get(
         success: true,
         data: {
           items: paged,
+          stats,
           pagination: {
             total: actionable.length,
             limit,
@@ -237,7 +275,7 @@ router.get(
       });
     }
 
-    const [items, total] = await Promise.all([
+    const [items, total, stats] = await Promise.all([
       ProjectRequest.find(filter)
         .populate('submittedBy', 'firstName lastName email role')
         .populate('mentorId', 'firstName lastName email role')
@@ -246,8 +284,9 @@ router.get(
         .skip(skip)
         .sort({ submittedAt: -1 }),
       ProjectRequest.countDocuments(filter),
+      computeStats(),
     ]);
-    res.json({ success: true, data: { items, pagination: { total, limit, skip, hasMore: total > skip + items.length } } });
+    res.json({ success: true, data: { items, stats, pagination: { total, limit, skip, hasMore: total > skip + items.length } } });
   })
 );
 

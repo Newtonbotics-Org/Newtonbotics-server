@@ -191,10 +191,22 @@ jest.mock('../../src/models/ProjectRequest', () => {
     find: jest.fn((filter = {}) => {
       const list = Array.from(mockRequests.values()).filter((r) => {
         if (filter.isDeleted?.$ne === true && r.isDeleted) return false;
-        if (filter.status && r.status !== filter.status) return false;
+        if (filter.status) {
+          if (typeof filter.status === 'object' && Array.isArray(filter.status.$in)) {
+            if (!filter.status.$in.includes(r.status)) return false;
+          } else if (r.status !== filter.status) {
+            return false;
+          }
+        }
         if (filter.requestType && r.requestType !== filter.requestType) return false;
         if (filter.currentStage && r.currentStage !== filter.currentStage) return false;
         if (filter.submittedBy && String(r.submittedBy) !== String(filter.submittedBy)) return false;
+        if (Array.isArray(filter.$or)) {
+          const hit = filter.$or.some((cond) =>
+            Object.entries(cond).some(([k, rx]) => rx instanceof RegExp && rx.test(String(r[k] || '')))
+          );
+          if (!hit) return false;
+        }
         return true;
       });
       return makeChain(list);
@@ -202,8 +214,21 @@ jest.mock('../../src/models/ProjectRequest', () => {
     countDocuments: jest.fn(async (filter = {}) => {
       return Array.from(mockRequests.values()).filter((r) => {
         if (filter.isDeleted?.$ne === true && r.isDeleted) return false;
-        if (filter.status && r.status !== filter.status) return false;
+        if (filter.status) {
+          if (typeof filter.status === 'object' && Array.isArray(filter.status.$in)) {
+            if (!filter.status.$in.includes(r.status)) return false;
+          } else if (r.status !== filter.status) {
+            return false;
+          }
+        }
         if (filter.requestType && r.requestType !== filter.requestType) return false;
+        if (filter.submittedBy && String(r.submittedBy) !== String(filter.submittedBy)) return false;
+        if (Array.isArray(filter.$or)) {
+          const hit = filter.$or.some((cond) =>
+            Object.entries(cond).some(([k, rx]) => rx instanceof RegExp && rx.test(String(r[k] || '')))
+          );
+          if (!hit) return false;
+        }
         return true;
       }).length;
     }),
@@ -450,5 +475,20 @@ describe('Multi-Stage Project & Startup Approval Workflow', () => {
     const startupOnly = await request(app).get('/api/project-requests?requestType=startup').set(hPlainAdmin);
     expect(startupOnly.status).toBe(200);
     expect(startupOnly.body.data.items).toHaveLength(1);
+    expect(startupOnly.body.data.stats).toEqual(
+      expect.objectContaining({
+        total: 2,
+        pendingProjectManager: 2,
+        pendingFinanceAndInventory: 0,
+        pendingPresidentialApproval: 0,
+        approved: 0,
+        rejected: 0,
+      })
+    );
+
+    const searchRes = await request(app).get('/api/project-requests?search=Standard').set(hPlainAdmin);
+    expect(searchRes.status).toBe(200);
+    expect(searchRes.body.data.items).toHaveLength(1);
+    expect(searchRes.body.data.items[0].title).toBe('Standard Robotics Build');
   });
 });
