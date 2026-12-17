@@ -12,6 +12,14 @@ const ORDER_STATUSES = [
 
 const SERVICE_TYPES = ['3d_printing', 'laser_engraving', 'doom_special'];
 
+const filamentUsageEntrySchema = new mongoose.Schema(
+  {
+    colour: { type: String, required: true, trim: true, maxlength: 50 },
+    grams: { type: Number, required: true, min: 0, max: 100000 },
+  },
+  { _id: false }
+);
+
 const auditEntrySchema = new mongoose.Schema(
   {
     action: { type: String, required: true, trim: true, maxlength: 100 },
@@ -101,6 +109,11 @@ const fabricationOrderSchema = new mongoose.Schema(
 
     colourCount: { type: Number, min: 1, max: 20, default: 1 },
     selectedColours: [{ type: String, trim: true, maxlength: 50 }],
+    filamentUsageByColour: { type: [filamentUsageEntrySchema], default: [] },
+    totalFilamentUsedGrams: { type: Number, min: 0, default: null },
+    filamentUsageRecordedAt: { type: Date, default: null },
+    filamentUsageRecordedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    filamentUsageRecordedByName: { type: String, trim: true, maxlength: 150, default: '' },
     additionalInstructions: { type: String, trim: true, maxlength: 2000 },
     modelNotes: { type: String, trim: true, maxlength: 2000 },
 

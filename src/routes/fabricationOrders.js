@@ -542,7 +542,8 @@ router.get(
     const items = await FabricationOrder.find(filter)
       .sort({ createdAt: -1 })
       .limit(200);
-    res.json({ success: true, data: { items } });
+    const filamentSummary = computeFilamentUsageSummary(items);
+    res.json({ success: true, data: { items, filamentSummary } });
   })
 );
 
@@ -1189,6 +1190,79 @@ router.post(
   })
 );
 
+function isOrderExcludedFromFilamentTotals(order) {
+  if (!order || order.isDeleted) return true;
+  if (order.status === 'Cancelled' || order.status === 'Rejected') return true;
+  if (order.paymentStatus === 'refunded') return true;
+  return false;
+}
+
+function computeFilamentUsageSummary(orders) {
+  const byColourMap = new Map();
+  let totalGrams = 0;
+  let recordedOrdersCount = 0;
+
+  for (const order of Array.isArray(orders) ? orders : []) {
+    if (isOrderExcludedFromFilamentTotals(order)) continue;
+    const entries = Array.isArray(order.filamentUsageByColour) ? order.filamentUsageByColour : [];
+    const hasRecordedEntries = entries.length > 0;
+    const hasRecordedTotal = typeof order.totalFilamentUsedGrams === 'number' && Number.isFinite(order.totalFilamentUsedGrams);
+    if (!hasRecordedEntries && !hasRecordedTotal) continue;
+
+    recordedOrdersCount += 1;
+    if (hasRecordedEntries) {
+      for (const entry of entries) {
+        const colour = String(entry?.colour || '').trim();
+        const grams = Number(entry?.grams);
+        if (!colour || !Number.isFinite(grams) || grams < 0) continue;
+        totalGrams += grams;
+        const key = colour.toLowerCase();
+        const existing = byColourMap.get(key);
+        if (existing) {
+          existing.grams += grams;
+        } else {
+          byColourMap.set(key, { colour, grams });
+        }
+      }
+    } else if (hasRecordedTotal) {
+      const grams = Number(order.totalFilamentUsedGrams);
+      if (grams >= 0) {
+        totalGrams += grams;
+        const fallbackColour =
+          Array.isArray(order.selectedColours) && order.selectedColours.length === 1
+            ? order.selectedColours[0]
+            : 'Unspecified';
+        const key = fallbackColour.toLowerCase();
+        const existing = byColourMap.get(key);
+        if (existing) {
+          existing.grams += grams;
+        } else {
+          byColourMap.set(key, { colour: fallbackColour, grams });
+        }
+      }
+    }
+  }
+
+  const roundedTotalGrams = Math.round(totalGrams * 1000) / 1000;
+  const byColour = Array.from(byColourMap.values())
+    .map((item) => {
+      const grams = Math.round(item.grams * 1000) / 1000;
+      return {
+        colour: item.colour,
+        grams,
+        kilograms: Math.round((grams / 1000) * 1000000) / 1000000,
+      };
+    })
+    .sort((a, b) => b.grams - a.grams);
+
+  return {
+    totalGrams: roundedTotalGrams,
+    totalKilograms: Math.round((roundedTotalGrams / 1000) * 1000000) / 1000000,
+    recordedOrdersCount,
+    byColour,
+  };
+}
+
 // Admin: Soft delete a fabrication order (preserves audit trail and related financial records)
 router.delete(
   '/admin/:id',
@@ -1252,6 +1326,110 @@ router.delete(
   })
 );
 
+// Admin: Record or update actual filament usage (grams per colour) for an order
+router.put(
+  '/admin/:id/filament-usage',
+  ...fabricationManagersOnly,
+  [
+    param('id').isMongoId(),
+    body('entries')
+      .isArray({ min: 1, max: 20 })
+      .withMessage('Provide at least one filament colour usage entry.'),
+    body('entries.*.colour')
+      .isString()
+      .trim()
+      .isLength({ min: 1, max: 50 })
+      .withMessage('Each filament entry must include a valid colour name.'),
+    body('entries.*.grams')
+      .isFloat({ min: 0, max: 100000 })
+      .withMessage('Filament usage in grams must be a non-negative number (0–100000).')
+      .toFloat(),
+    body('note').optional({ nullable: true }).isString().trim().isLength({ max: 500 }),
+  ],
+  asyncHandler(async (req, res) => {
+    validated(req);
+    const existing = await FabricationOrder.findById(req.params.id);
+    if (!existing || existing.isDeleted) {
+      throw notFoundErrorHandler('Fabrication order');
+    }
+    if (existing.serviceType === 'laser_engraving') {
+      return res.status(400).json({
+        success: false,
+        message: 'Filament usage tracking applies only to 3D printing and Doom Special orders.',
+      });
+    }
+
+    const normalizedEntries = [];
+    const seenColours = new Set();
+    let totalGrams = 0;
+
+    for (const raw of req.body.entries) {
+      const colour = String(raw.colour || '').trim();
+      const grams = Math.round(Number(raw.grams) * 1000) / 1000;
+      if (!colour || !Number.isFinite(grams) || grams < 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Each filament entry requires a colour name and non-negative numeric grams.',
+        });
+      }
+      const key = colour.toLowerCase();
+      if (seenColours.has(key)) {
+        return res.status(400).json({
+          success: false,
+          message: `Duplicate filament colour "${colour}" in usage entries.`,
+        });
+      }
+      seenColours.add(key);
+      totalGrams += grams;
+      normalizedEntries.push({ colour, grams });
+    }
+
+    const roundedTotal = Math.round(totalGrams * 1000) / 1000;
+    const now = new Date();
+    const userId = req.user._id || req.user.id;
+    const managerName = actorName(req.user);
+    const note = typeof req.body.note === 'string' ? req.body.note.trim() : '';
+
+    const updated = await FabricationOrder.findOneAndUpdate(
+      { _id: req.params.id, isDeleted: { $ne: true } },
+      {
+        $set: {
+          filamentUsageByColour: normalizedEntries,
+          totalFilamentUsedGrams: roundedTotal,
+          filamentUsageRecordedAt: now,
+          filamentUsageRecordedBy: userId,
+          filamentUsageRecordedByName: managerName,
+        },
+        $push: {
+          auditHistory: {
+            action: 'filament_usage_updated',
+            fromStatus: existing.status,
+            toStatus: existing.status,
+            note: `Filament usage recorded: ${roundedTotal} g (${normalizedEntries
+              .map((e) => `${e.colour}: ${e.grams} g`)
+              .join(', ')})${note ? ` — ${note}` : ''}`,
+            changedBy: userId,
+            changedByName: managerName,
+            changedAt: now,
+          },
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!updated) {
+      throw notFoundErrorHandler('Fabrication order');
+    }
+
+    res.json({
+      success: true,
+      message: `Filament usage recorded (${roundedTotal} g)`,
+      data: { item: updated },
+    });
+  })
+);
+
 module.exports = router;
 module.exports.canManageFabricationOrders = canManageFabricationOrders;
 module.exports.hashTrackingToken = hashTrackingToken;
+module.exports.computeFilamentUsageSummary = computeFilamentUsageSummary;
