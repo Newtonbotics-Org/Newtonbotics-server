@@ -375,4 +375,41 @@ describe('Filament usage tracking', () => {
     expect(res.body.data.filamentSummary.totalKilograms).toBe(0.31);
     expect(res.body.data.filamentSummary.recordedOrdersCount).toBe(1);
   });
+
+  test('Recording usage on an already-Completed Doom Special order immediately updates GET /admin filamentSummary', async () => {
+    const orderId = new mongoose.Types.ObjectId().toString();
+    mockOrders.push({
+      _id: orderId,
+      orderReference: 'NB-DOOM-225',
+      serviceType: 'doom_special',
+      status: 'Completed',
+      paymentStatus: 'paid',
+      isDeleted: false,
+      filamentUsageByColour: [],
+      totalFilamentUsedGrams: null,
+      auditHistory: [],
+    });
+
+    const app = buildApp();
+
+    const saveRes = await request(app)
+      .put(`/api/fabrication-orders/admin/${orderId}/filament-usage`)
+      .set('Authorization', 'Bearer token')
+      .set('x-test-role', 'admin')
+      .send({ entries: [{ colour: 'Silver', grams: 225.18 }] });
+
+    expect(saveRes.status).toBe(200);
+    expect(saveRes.body.data.item.totalFilamentUsedGrams).toBe(225.18);
+
+    const listRes = await request(app)
+      .get('/api/fabrication-orders/admin')
+      .set('Authorization', 'Bearer token')
+      .set('x-test-role', 'admin');
+
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.data.filamentSummary.totalGrams).toBe(225.18);
+    expect(listRes.body.data.filamentSummary.byColour).toEqual([
+      { colour: 'Silver', grams: 225.18, kilograms: 0.22518 },
+    ]);
+  });
 });
