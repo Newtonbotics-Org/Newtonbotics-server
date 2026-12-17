@@ -119,7 +119,7 @@ jest.mock('../../src/models/PrintingColour', () => ({
 }));
 
 const fabricationRouter = require('../../src/routes/fabricationOrders');
-const { computeFilamentUsageSummary } = fabricationRouter;
+const { computeFilamentUsageSummary, isOrderExcludedFromFilamentTotals } = fabricationRouter;
 
 function buildApp() {
   const app = express();
@@ -134,7 +134,19 @@ describe('Filament usage tracking', () => {
     mockOrders.length = 0;
   });
 
-  test('computeFilamentUsageSummary aggregates multi-colour usage and excludes cancelled/rejected/refunded/deleted orders', () => {
+  test('computeFilamentUsageSummary counts only Completed non-deleted non-refunded orders and handles status transitions', () => {
+    const inProgressOrder = {
+      _id: '2',
+      status: 'In Progress',
+      paymentStatus: 'partial',
+      isDeleted: false,
+      filamentUsageByColour: [
+        { colour: 'White', grams: 399.5 },
+        { colour: 'Red', grams: 500 },
+      ],
+      totalFilamentUsedGrams: 899.5,
+    };
+
     const orders = [
       {
         _id: '1',
@@ -148,17 +160,7 @@ describe('Filament usage tracking', () => {
         ],
         totalFilamentUsedGrams: 1550.5,
       },
-      {
-        _id: '2',
-        status: 'In Progress',
-        paymentStatus: 'partial',
-        isDeleted: false,
-        filamentUsageByColour: [
-          { colour: 'White', grams: 399.5 },
-          { colour: 'Red', grams: 500 },
-        ],
-        totalFilamentUsedGrams: 899.5,
-      },
+      inProgressOrder,
       {
         _id: '3',
         status: 'Pending Review',
@@ -202,15 +204,36 @@ describe('Filament usage tracking', () => {
       },
     ];
 
-    const summary = computeFilamentUsageSummary(orders);
-    expect(summary.totalGrams).toBe(2450);
-    expect(summary.totalKilograms).toBe(2.45);
-    expect(summary.recordedOrdersCount).toBe(2);
-    expect(summary.byColour).toEqual([
+    expect(isOrderExcludedFromFilamentTotals(inProgressOrder)).toBe(true);
+    expect(isOrderExcludedFromFilamentTotals(orders[0])).toBe(false);
+
+    // Initially only order 1 (Completed) is counted
+    const beforeCompletion = computeFilamentUsageSummary(orders);
+    expect(beforeCompletion.totalGrams).toBe(1550.5);
+    expect(beforeCompletion.totalKilograms).toBe(1.5505);
+    expect(beforeCompletion.recordedOrdersCount).toBe(1);
+    expect(beforeCompletion.byColour).toEqual([
+      { colour: 'Black', grams: 1200, kilograms: 1.2 },
+      { colour: 'White', grams: 350.5, kilograms: 0.3505 },
+    ]);
+
+    // When order 2 transitions to Completed, its already-recorded usage is included
+    inProgressOrder.status = 'Completed';
+    const afterCompletion = computeFilamentUsageSummary(orders);
+    expect(afterCompletion.totalGrams).toBe(2450);
+    expect(afterCompletion.totalKilograms).toBe(2.45);
+    expect(afterCompletion.recordedOrdersCount).toBe(2);
+    expect(afterCompletion.byColour).toEqual([
       { colour: 'Black', grams: 1200, kilograms: 1.2 },
       { colour: 'White', grams: 750, kilograms: 0.75 },
       { colour: 'Red', grams: 500, kilograms: 0.5 },
     ]);
+
+    // If reopened / moved away from Completed, its usage is excluded again
+    inProgressOrder.status = 'In Progress';
+    const afterReopen = computeFilamentUsageSummary(orders);
+    expect(afterReopen.totalGrams).toBe(1550.5);
+    expect(afterReopen.recordedOrdersCount).toBe(1);
   });
 
   test('PUT /admin/:id/filament-usage records multi-colour usage for authorized managers without changing pricing', async () => {

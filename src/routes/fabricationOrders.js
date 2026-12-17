@@ -1192,8 +1192,8 @@ router.post(
 
 function isOrderExcludedFromFilamentTotals(order) {
   if (!order || order.isDeleted) return true;
-  if (order.status === 'Cancelled' || order.status === 'Rejected') return true;
-  if (order.paymentStatus === 'refunded') return true;
+  if (order.status !== 'Completed') return true;
+  if (String(order.paymentStatus ?? '').trim().toLowerCase() === 'refunded') return true;
   return false;
 }
 
@@ -1433,3 +1433,4 @@ module.exports = router;
 module.exports.canManageFabricationOrders = canManageFabricationOrders;
 module.exports.hashTrackingToken = hashTrackingToken;
 module.exports.computeFilamentUsageSummary = computeFilamentUsageSummary;
+module.exports.isOrderExcludedFromFilamentTotals = isOrderExcludedFromFilamentTotals;
