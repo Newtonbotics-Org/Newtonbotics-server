@@ -46,7 +46,7 @@ const verifyToken = async (req, res, next) => {
       return next(authenticationErrorHandler('User no longer exists'));
     }
 
-    if (!user.isActive) {
+    if (user.isActive === false) {
       return next(authenticationErrorHandler('User account is deactivated'));
     }
 
