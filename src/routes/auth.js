@@ -8,6 +8,8 @@ const isRedisEnabled = () => process.env.REDIS_ENABLED === 'true';
 const User = require('../models/User');
 const { asyncHandler, ApiError, validationErrorHandler, conflictErrorHandler, authenticationErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
 const { verifyToken, authRateLimit } = require('../middleware/auth');
+const { requireTurnstile } = require('../utils/turnstile');
+const { rejectHoneypot, registerLimiter, otpRequestLimiter } = require('../utils/botProtection');
 const logger = require('../utils/logger');
 const { sendPasswordResetEmail, sendPasswordResetOtpEmail } = require('../services/emailService');
 const RoleApproval = require('../models/RoleApproval');
@@ -169,7 +171,7 @@ const changePasswordValidation = [
 // @route   POST /api/auth/register
 // @desc    Register a new user
 // @access  Public
-router.post('/register', authRateLimit, registerValidation, asyncHandler(async (req, res) => {
+router.post('/register', registerLimiter, authRateLimit, rejectHoneypot(), requireTurnstile(), registerValidation, asyncHandler(async (req, res) => {
   // Check for validation errors
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -645,7 +647,7 @@ router.post('/logout', asyncHandler(async (req, res) => {
 // @route   POST /api/auth/forgot-password
 // @desc    Send password reset email
 // @access  Public
-router.post('/forgot-password', authRateLimit, forgotPasswordValidation, asyncHandler(async (req, res) => {
+router.post('/forgot-password', otpRequestLimiter, authRateLimit, rejectHoneypot(), requireTurnstile(), forgotPasswordValidation, asyncHandler(async (req, res) => {
   // Check for validation errors
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -799,7 +801,7 @@ function checkInMemoryRateLimit(key, maxCount, windowMs, now = Date.now()) {
 // @route   POST /api/auth/forgot-password-otp
 // @desc    Send 6-digit OTP for password reset
 // @access  Public
-router.post('/forgot-password-otp', authRateLimit, sendOtpValidation, asyncHandler(async (req, res) => {
+router.post('/forgot-password-otp', otpRequestLimiter, authRateLimit, rejectHoneypot(), requireTurnstile(), sendOtpValidation, asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     throw validationErrorHandler(errors);

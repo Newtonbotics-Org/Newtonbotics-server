@@ -4,7 +4,22 @@ const router = express.Router();
 const ContactSubmission = require('../models/ContactSubmission');
 const { verifyToken, requireAdminPageAccess } = require('../middleware/auth');
 const { sendContactAcknowledgement, sendContactNotificationToAdmin } = require('../services/emailService');
+const { requireTurnstile } = require('../utils/turnstile');
+const { contactSubmitLimiter, rejectHoneypot, createDuplicateGuard } = require('../utils/botProtection');
 const logger = require('../utils/logger');
+
+const contactDuplicateGuard = createDuplicateGuard({
+  ttlMs: 5 * 60 * 1000,
+  keyBuilder: (req) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object') return null;
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
+    const message = typeof body.message === 'string' ? body.message.trim() : '';
+    if (!email || !subject || !message) return null;
+    return `contact:${email}:${subject}:${message}`;
+  },
+});
 
 const VALID_CONTACT_STATUSES = new Set(['new', 'in_progress', 'resolved', 'closed']);
 const VALID_CONTACT_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
@@ -23,7 +38,13 @@ router.get('/', (_req, res) => {
 });
 
 // POST /api/contact/submit - Submit contact form
-router.post('/submit', async (req, res) => {
+router.post(
+  '/submit',
+  contactSubmitLimiter,
+  rejectHoneypot(),
+  requireTurnstile(),
+  contactDuplicateGuard,
+  async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     const { name, email, subject, message, phone, category } = body;
@@ -87,6 +108,25 @@ router.post('/submit', async (req, res) => {
         success: false,
         error: 'Message too long. Maximum 1000 characters allowed.'
       });
+    }
+
+    // Check recent DB duplicates within 5 minutes without touching historical records
+    if (typeof ContactSubmission.findOne === 'function') {
+      const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
+      const recentDuplicate = await ContactSubmission.findOne({
+        email: trimmedEmail,
+        subject: trimmedSubject,
+        message: trimmedMessage,
+        createdAt: { $gte: fiveMinutesAgo },
+      }).catch(() => null);
+      if (recentDuplicate) {
+        return res.status(409).json({
+          success: false,
+          code: 'DUPLICATE_SUBMISSION',
+          error: 'Duplicate submission detected. Please wait a few minutes before submitting again.',
+          message: 'Duplicate submission detected. Please wait a few minutes before submitting again.',
+        });
+      }
     }
 
     // Create contact submission

@@ -7,6 +7,8 @@ const News = require('../models/News');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler } = require('../middleware/errorHandler');
 const { verifyToken, requireAdminPageAccess } = require('../middleware/auth');
 const { sendNewsletterCampaign, sendTestNewsletter } = require('../services/emailService');
+const { requireTurnstile } = require('../utils/turnstile');
+const { newsletterSubscribeLimiter, rejectHoneypot } = require('../utils/botProtection');
 const {
   parseMonthYear,
   formatMonthKey,
@@ -20,6 +22,9 @@ const logger = require('../utils/logger');
 // POST /api/newsletter/subscribe
 router.post(
   '/subscribe',
+  newsletterSubscribeLimiter,
+  rejectHoneypot(),
+  requireTurnstile(),
   [
     body('email').isEmail().normalizeEmail().isLength({ max: 255 }),
     body('firstName').optional().isString().isLength({ max: 100 }),
