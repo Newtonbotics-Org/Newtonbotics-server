@@ -124,10 +124,9 @@ const notificationSchema = new mongoose.Schema({
     type: Date
   },
   
-  // Expiration
+  // Expiration (TTL index declared below via notificationSchema.index)
   expiresAt: {
-    type: Date,
-    index: { expireAfterSeconds: 0 }
+    type: Date
   },
   
   // Additional metadata
