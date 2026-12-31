@@ -14,6 +14,7 @@ require('dotenv').config();
 const { connectDB, getConnectionStatus } = require('./config/database');
 const { setupSocketIO } = require('./config/socket');
 const { createCorsOptions } = require('./config/cors');
+const { getClientIp } = require('./utils/turnstile');
 const logger = require('./utils/logger');
 const { errorHandler } = require('./middleware/errorHandler');
 const notFoundHandler = require('./middleware/notFoundHandler');
@@ -96,6 +97,7 @@ const rateLimitWindowMs = parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || (15 
 const limiter = rateLimit({
   windowMs: rateLimitWindowMs,
   max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS, 10) || 100,
+  keyGenerator: (req) => getClientIp(req),
   message: {
     error: 'Too many requests from this IP, please try again later.',
     retryAfter: Math.ceil(rateLimitWindowMs / 1000 / 60),
@@ -111,6 +113,7 @@ const speedLimiter = slowDown({
   windowMs: speedLimitWindowMs,
   delayAfter: 50,
   delayMs: () => 500,
+  keyGenerator: (req) => getClientIp(req),
   skip: () => isRateLimitDisabled,
 });
 

@@ -50,12 +50,31 @@ const requireFabricationManager = (req, res, next) => {
 
 const fabricationManagersOnly = [verifyToken, requireFabricationManager];
 
+const { requireTurnstile, getClientIp } = require('../utils/turnstile');
+const { rejectHoneypot, createDuplicateGuard } = require('../utils/botProtection');
+
+const orderDuplicateGuard = createDuplicateGuard({
+  ttlMs: 2 * 60 * 1000,
+  keyBuilder: (req) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object') return null;
+    const email = typeof body.customerEmail === 'string' ? body.customerEmail.trim().toLowerCase() : '';
+    const phone = typeof body.customerPhone === 'string' ? body.customerPhone.trim() : '';
+    const serviceType = typeof body.serviceType === 'string' ? body.serviceType.trim() : '';
+    const modelName = typeof body.modelName === 'string' ? body.modelName.trim() : '';
+    const quantity = body.quantity ?? 1;
+    if (!email || !serviceType) return null;
+    return `order:${email}:${phone}:${serviceType}:${modelName}:${quantity}`;
+  },
+});
+
 const orderSubmitLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 15,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: () => process.env.DISABLE_RATE_LIMIT === 'true' || process.env.NODE_ENV === 'test',
+  keyGenerator: (req) => getClientIp(req),
+  skip: () => process.env.DISABLE_RATE_LIMIT === 'true' || (process.env.NODE_ENV === 'test' && process.env.TEST_BOT_RATE_LIMIT !== 'true'),
   message: { success: false, message: 'Too many order requests. Please try again later.' },
 });
 
@@ -231,6 +250,9 @@ router.get('/admin/rate-card', ...fabricationManagersOnly, (_req, res) => {
 router.post(
   '/',
   orderSubmitLimiter,
+  rejectHoneypot(),
+  requireTurnstile(),
+  orderDuplicateGuard,
   createOrderValidators,
   asyncHandler(async (req, res) => {
     validated(req);
