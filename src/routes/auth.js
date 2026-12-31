@@ -310,8 +310,8 @@ router.post('/login', authRateLimit, loginValidation, asyncHandler(async (req, r
     throw authenticationErrorHandler('Invalid email or password');
   }
 
-  // Check if user is active
-  if (!user.isActive) {
+  // Check if user is active (only reject explicitly deactivated accounts)
+  if (user.isActive === false) {
     throw authorizationErrorHandler('Account is deactivated. Please contact administrator.');
   }
 
@@ -543,7 +543,7 @@ router.post('/refresh', authRateLimit, asyncHandler(async (req, res) => {
 
     // Get user
     const user = await User.findById(decoded.sub);
-    if (!user || !user.isActive) {
+    if (!user || user.isActive === false) {
       throw new Error('User not found or inactive');
     }
 
@@ -730,7 +730,7 @@ router.post('/reset-password', authRateLimit, resetPasswordValidation, asyncHand
 
     // Get user
     const user = await User.findById(decoded.sub);
-    if (!user || !user.isActive) {
+    if (!user || user.isActive === false) {
       throw new Error('User not found or inactive');
     }
 
@@ -833,7 +833,7 @@ router.post('/forgot-password-otp', authRateLimit, sendOtpValidation, asyncHandl
   const user = await User.findOne({ email }).select(
     '+passwordResetOtp.requestCount +passwordResetOtp.requestWindowStart'
   );
-  if (!user || !user.isActive) {
+  if (!user || user.isActive === false) {
     return res.json({ success: true, message: GENERIC_OTP_SENT_MESSAGE });
   }
 
@@ -912,7 +912,7 @@ router.post('/verify-reset-otp', authRateLimit, verifyOtpValidation, asyncHandle
   const user = await User.findOne({ email }).select(
     '+passwordResetOtp.hash +passwordResetOtp.expiresAt +passwordResetOtp.attempts'
   );
-  if (!user || !user.isActive) {
+  if (!user || user.isActive === false) {
     throw new ApiError(400, GENERIC_OTP_INVALID_MESSAGE);
   }
 
@@ -1040,7 +1040,7 @@ router.post('/reset-password-otp', authRateLimit, resetWithTokenValidation, asyn
     }
 
     const user = await User.findById(decoded.sub);
-    if (!user || !user.isActive) {
+    if (!user || user.isActive === false) {
       throw new ApiError(400, 'User not found or inactive');
     }
 
@@ -1059,7 +1059,7 @@ router.post('/reset-password-otp', authRateLimit, resetWithTokenValidation, asyn
       const consumed = await User.findOneAndUpdate(
         {
           _id: user._id,
-          isActive: true,
+          isActive: { $ne: false },
           'passwordResetOtp.resetTokenJti': decoded.jti,
           'passwordResetOtp.resetTokenExpiresAt': { $gt: new Date() },
         },

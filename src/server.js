@@ -136,7 +136,7 @@ app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, '../public/index.html'));
 });
 
-// Health check endpoint
+// Health check endpoint (liveness)
 app.get('/health', async (req, res) => {
   const db = getConnectionStatus();
   res.status(200).json({
@@ -149,6 +149,18 @@ app.get('/health', async (req, res) => {
     database: db.hasMongoURI ? (db.isConnected ? 'Connected' : 'Not connected') : 'Not configured',
     databaseDetails: db,
     redis: (process.env.REDIS_HOST && process.env.REDIS_PORT) ? 'Configured' : 'Not configured'
+  });
+});
+
+// Readiness check endpoint (returns 503 when database is unavailable)
+app.get('/health/ready', async (req, res) => {
+  const db = getConnectionStatus();
+  const ready = Boolean(db.isConnected);
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'OK' : 'NOT_READY',
+    timestamp: new Date().toISOString(),
+    database: db.hasMongoURI ? (db.isConnected ? 'Connected' : 'Not connected') : 'Not configured',
+    databaseDetails: db,
   });
 });
 

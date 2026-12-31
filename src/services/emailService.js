@@ -68,7 +68,17 @@ function resolvePaymentQrForEmail(paymentQrUrl) {
 const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
 const fromEmail = process.env.EMAIL_FROM || process.env.BREVO_SENDER_EMAIL || 'robotics.club@rishihood.edu.in';
 const fromName = process.env.EMAIL_FROM_NAME || 'NewtonBotics';
-const baseUrl = process.env.APP_BASE_URL || 'http://localhost:3000';
+
+function getFrontendBaseUrl() {
+  const configured = (process.env.FRONTEND_URL || process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configured) {
+    return configured;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    return 'https://newtonbotics.in';
+  }
+  return 'http://localhost:3000';
+}
 
 function parseRecipients(to) {
   if (Array.isArray(to)) {
@@ -163,7 +173,7 @@ function buildHtml(title, body) {
 }
 
 async function sendPasswordResetEmail({ email, token }) {
-  const link = `${baseUrl}/reset-password?token=${encodeURIComponent(token)}`;
+  const link = `${getFrontendBaseUrl()}/reset-password?token=${encodeURIComponent(token)}`;
   const subject = 'Reset your NewtonBotics password';
   const html = buildHtml('Reset your password', `
     <p>We received a request to reset your password.</p>
@@ -243,7 +253,7 @@ module.exports = {
 async function sendProjectCreatedNotification({ project, recipients = [] }) {
   if (!project) return;
   const subject = `New Project Created: ${project.title}`;
-  const link = `${baseUrl}/projects/${project._id}`;
+  const link = `${getFrontendBaseUrl()}/projects/${project._id}`;
   const html = buildHtml('New Project Created', `
     <p><strong>${project.title}</strong> has been created.</p>
     <p>Status: ${project.status}</p>
@@ -286,7 +296,7 @@ module.exports.sendInventoryCheckoutEmail = sendInventoryCheckoutEmail;
 async function sendProjectStatusChangedEmail({ project, oldStatus, newStatus, recipients = [] }) {
   if (!project || !oldStatus || !newStatus) return;
   const subject = `Project Status Updated: ${project.title}`;
-  const link = `${baseUrl}/projects/${project._id}`;
+  const link = `${getFrontendBaseUrl()}/projects/${project._id}`;
   const html = buildHtml('Project Status Changed', `
     <p><strong>${project.title}</strong> status updated from <strong>${oldStatus}</strong> to <strong>${newStatus}</strong>.</p>
     <p><a href="${link}">View Project</a></p>
@@ -375,7 +385,7 @@ async function sendNewsletterCampaign({
           .replace(/{{firstName}}/g, recipient.firstName || '')
           .replace(/{{lastName}}/g, recipient.lastName || '');
 
-        const unsubscribeLink = `${baseUrl}/newsletter/unsubscribe?email=${encodeURIComponent(recipient.email)}`;
+        const unsubscribeLink = `${getFrontendBaseUrl()}/newsletter/unsubscribe?email=${encodeURIComponent(recipient.email)}`;
         personalizedContent += `<br><br><hr><p style="font-size:12px; color:#666;"><a href="${unsubscribeLink}">Unsubscribe from this newsletter</a></p>`;
 
         const html = buildNewsletterHtml(campaign.title, personalizedContent, campaign.template);
@@ -532,7 +542,7 @@ function formatServiceLabel(serviceType) {
 }
 
 function buildTrackingLink(trackingToken) {
-  const frontendBase = (process.env.FRONTEND_URL || process.env.APP_BASE_URL || 'http://localhost:3000').replace(/\/+$/, '');
+  const frontendBase = getFrontendBaseUrl();
   return `${frontendBase}/orders/track?token=${encodeURIComponent(trackingToken || '')}`;
 }
 
