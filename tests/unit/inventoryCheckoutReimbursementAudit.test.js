@@ -343,20 +343,29 @@ describe('RBAC, Inventory Checkouts, Audit, Decommission & Reimbursements', () =
     const memberHeaders = { Authorization: 'Bearer tok', 'x-test-userid': '507f1f77bcf86cd799439099', 'x-test-role': 'team_member' };
     const invHeaders = { Authorization: 'Bearer tok', 'x-test-userid': '507f1f77bcf86cd799439001', 'x-test-role': 'team_member', 'x-test-subroles': 'inventory_management' };
 
+    const addUtcDaysIso = (days) => {
+      const date = new Date();
+      date.setUTCDate(date.getUTCDate() + days);
+      return date.toISOString().slice(0, 10);
+    };
+    const expectedReturnDate = addUtcDaysIso(7);
+    const requestedDueDate = addUtcDaysIso(14);
+    const incidentDate = addUtcDaysIso(-1);
+
     // Safety acknowledgement and expectedReturnDate required
     const badReq1 = await request(app).post(`/api/inventory/equipment/${eqId}/request`).set(memberHeaders).send({ quantity: 1 });
     expect(badReq1.status).toBe(400);
 
     const badReq2 = await request(app).post(`/api/inventory/equipment/${eqId}/request`).set(memberHeaders).send({
       quantity: 2,
-      expectedReturnDate: '2026-12-30',
+      expectedReturnDate,
       safetyAcknowledged: false,
     });
     expect(badReq2.status).toBe(400);
 
     const okReq = await request(app).post(`/api/inventory/equipment/${eqId}/request`).set(memberHeaders).send({
       quantity: 2,
-      expectedReturnDate: '2026-12-30',
+      expectedReturnDate,
       reason: 'Rover testing',
       safetyAcknowledged: true,
     });
@@ -376,8 +385,8 @@ describe('RBAC, Inventory Checkouts, Audit, Decommission & Reimbursements', () =
     expect(mockEquipmentDocs[0].currentQuantity).toBe(3);
 
     // Member requests extension & reports damage/loss
-    expect((await request(app).post(`/api/inventory/checkouts/${checkoutId}/extension`).set(memberHeaders).send({ requestedDueDate: '2027-01-05', reason: 'Need extra week' })).status).toBe(200);
-    expect((await request(app).post(`/api/inventory/checkouts/${checkoutId}/damage-loss`).set(memberHeaders).send({ type: 'damaged', reason: 'Cell puffed', incidentDate: '2026-12-11' })).status).toBe(200);
+    expect((await request(app).post(`/api/inventory/checkouts/${checkoutId}/extension`).set(memberHeaders).send({ requestedDueDate, reason: 'Need extra week' })).status).toBe(200);
+    expect((await request(app).post(`/api/inventory/checkouts/${checkoutId}/damage-loss`).set(memberHeaders).send({ type: 'damaged', reason: 'Cell puffed', incidentDate })).status).toBe(200);
     expect(mockSendDamageLoss).toHaveBeenCalled();
 
     // Overdue reminder deduplication (3+ days past due)

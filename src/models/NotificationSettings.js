@@ -5,8 +5,7 @@ const notificationSettingsSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
     required: true,
-    unique: true,
-    index: true
+    unique: true
   },
   
   // Email notification settings
@@ -95,8 +94,7 @@ const notificationSettingsSchema = new mongoose.Schema({
   toObject: { virtuals: true }
 });
 
-// Indexes
-notificationSettingsSchema.index({ userId: 1 });
+// Indexes (userId already has a unique index on the schema field)
 notificationSettingsSchema.index({ 'email.enabled': 1 });
 notificationSettingsSchema.index({ 'push.enabled': 1 });
 

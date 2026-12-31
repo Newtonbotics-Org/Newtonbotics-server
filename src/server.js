@@ -1,4 +1,5 @@
 const express = require('express');
+const http = require('http');
 const path = require('path');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -49,9 +50,11 @@ const achievementRoutes = require('./routes/achievements');
 const fabricationOrderRoutes = require('./routes/fabricationOrders');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
-// Bind to all interfaces by default for PaaS platforms (Render, Railway, etc.)
-const HOST = process.env.HOST || '0.0.0.0';
+app.set('trust proxy', 1);
+
+const parsedEnvPort = Number(process.env.PORT);
+const PORT = Number.isInteger(parsedEnvPort) && parsedEnvPort > 0 ? parsedEnvPort : 3006;
+const HOST = '0.0.0.0';
 
 // Security middleware
 app.use(helmet({
@@ -281,22 +284,44 @@ app.use(errorHandler);
 
 // Start HTTP server only in non-serverless environments
 if (!process.env.VERCEL && process.env.NODE_ENV !== 'test') {
-  (async () => {
-    try {
-      await connectDB();
-    } catch (err) {
-      logger.warn('Starting without MongoDB connection');
-    }
-    const server = app.listen(PORT, HOST, () => {
-      logger.info(`🚀 NewtonBotics Backend Server running on http://${HOST}:${PORT}`);
-      logger.info(`📊 Environment: ${process.env.NODE_ENV}`);
-      logger.info(`🔗 Health Check: http://${HOST}:${PORT}/health`);
+  const { disconnectDB } = require('./config/database');
+  const server = http.createServer(app);
+
+  try {
+    setupSocketIO(server);
+  } catch (e) {
+    logger.warn('Socket.IO not initialized:', e?.message || e);
+  }
+
+  server.on('error', (error) => {
+    logger.error('HTTP server failed:', error);
+    process.exit(1);
+  });
+
+  server.listen(PORT, HOST, () => {
+    logger.info(`🚀 NewtonBotics Backend Server running on http://${HOST}:${PORT}`);
+    logger.info(`📊 Environment: ${process.env.NODE_ENV || 'development'}`);
+    logger.info(`🔗 Health Check: http://${HOST}:${PORT}/health`);
+  });
+
+  connectDB().catch((err) => {
+    logger.warn('Starting without MongoDB connection:', err?.message || err);
+  });
+
+  const gracefulShutdown = (signal) => {
+    logger.info(`${signal} received, shutting down gracefully`);
+    server.close(async () => {
+      try {
+        await disconnectDB();
+      } catch (err) {
+        logger.warn('Error closing MongoDB during shutdown:', err?.message || err);
+      }
+      logger.info('Process terminated');
+      process.exit(0);
     });
-    try {
-      setupSocketIO(server);
-    } catch (e) {
-      logger.warn('Socket.IO not initialized');
-    }
-  })();
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 module.exports = app;

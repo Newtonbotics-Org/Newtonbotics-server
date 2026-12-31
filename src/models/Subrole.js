@@ -99,8 +99,7 @@ subroleSchema.virtual('categoryDisplayName').get(function() {
   return categoryMap[this.category] || this.category;
 });
 
-// Indexes for performance
-subroleSchema.index({ name: 1 });
+// Indexes for performance (name already has a unique index on the schema field)
 subroleSchema.index({ category: 1 });
 subroleSchema.index({ isActive: 1 });
 subroleSchema.index({ priority: -1 });
