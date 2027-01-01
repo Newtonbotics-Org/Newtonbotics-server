@@ -25,6 +25,7 @@ const {
   sendFabricationPaymentConfirmedEmail,
   sendFabricationStatusEmail,
 } = require('../services/emailService');
+const { cleanupExpiredUnpaidOrders } = require('../services/fabricationOrderExpiryService');
 const logger = require('../utils/logger');
 
 const router = express.Router();
@@ -544,7 +545,7 @@ router.put(
   })
 );
 
-// Admin: List fabrication orders
+// Admin: List fabrication orders (All Time by default, with optional pagination & date filters)
 router.get(
   '/admin',
   ...fabricationManagersOnly,
@@ -561,11 +562,63 @@ router.get(
       const regex = new RegExp(escaped, 'i');
       filter.$or = [{ orderReference: regex }, { modelName: regex }, { customerName: regex }];
     }
-    const items = await FabricationOrder.find(filter)
-      .sort({ createdAt: -1 })
-      .limit(200);
+    if (req.query.startDate || req.query.endDate) {
+      const createdAtFilter = {};
+      if (req.query.startDate) {
+        const start = new Date(req.query.startDate);
+        if (!Number.isNaN(start.getTime())) createdAtFilter.$gte = start;
+      }
+      if (req.query.endDate) {
+        const end = new Date(req.query.endDate);
+        if (!Number.isNaN(end.getTime())) createdAtFilter.$lte = end;
+      }
+      if (Object.keys(createdAtFilter).length > 0) {
+        filter.createdAt = createdAtFilter;
+      }
+    }
+
+    const parsedPage = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const parsedLimit = Math.min(1000, Math.max(1, parseInt(req.query.limit, 10) || 500));
+    const skip = (parsedPage - 1) * parsedLimit;
+
+    const baseQuery = FabricationOrder.find(filter).sort({ createdAt: -1 });
+    if (skip > 0 && typeof baseQuery.skip === 'function') {
+      baseQuery.skip(skip);
+    }
+    const [items, total] = await Promise.all([
+      baseQuery.limit(parsedLimit),
+      typeof FabricationOrder.countDocuments === 'function'
+        ? FabricationOrder.countDocuments(filter)
+        : Promise.resolve(null),
+    ]);
+
+    const totalCount = typeof total === 'number' ? total : items.length;
+    const totalPages = Math.max(1, Math.ceil(totalCount / parsedLimit));
     const filamentSummary = computeFilamentUsageSummary(items);
-    res.json({ success: true, data: { items, filamentSummary } });
+    res.json({
+      success: true,
+      data: {
+        items,
+        filamentSummary,
+        pagination: {
+          page: parsedPage,
+          limit: parsedLimit,
+          total: totalCount,
+          totalPages,
+          hasMore: parsedPage < totalPages,
+        },
+      },
+    });
+  })
+);
+
+// Admin: Dry-run report of expired unpaid orders (30+ days)
+router.get(
+  '/admin/expiry-dry-run',
+  ...fabricationManagersOnly,
+  asyncHandler(async (_req, res) => {
+    const report = await cleanupExpiredUnpaidOrders({ dryRun: true });
+    res.json({ success: true, data: report });
   })
 );
 
