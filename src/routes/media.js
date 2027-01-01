@@ -2,6 +2,7 @@ const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
 const { optionalAuth, verifyToken, requireAdminPageAccess, requireProjectLeaderOrOwner, isLabMember } = require('../middleware/auth');
+const { uploadLimiter } = require('../utils/botProtection');
 const Media = require('../models/Media');
 const MediaCategory = require('../models/MediaCategory');
 const MediaCollection = require('../models/MediaCollection');
@@ -144,6 +145,7 @@ router.post(
 router.post(
   '/',
   verifyToken,
+  uploadLimiter,
   requireProjectLeaderOrOwner, // Allow project leaders to create media
   [
     body('title').isString().isLength({ min: 2, max: 255 }),

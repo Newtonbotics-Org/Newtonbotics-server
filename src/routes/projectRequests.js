@@ -2,6 +2,7 @@ const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
 const { verifyToken, requireAdminPageAccess, hasAdminPagePermission } = require('../middleware/auth');
+const { projectRequestLimiter } = require('../utils/botProtection');
 
 const {
   REQUEST_TYPES,
@@ -506,6 +507,7 @@ router.get('/:id/document', verifyToken, [param('id').isMongoId().withMessage('I
 router.post(
   '/',
   verifyToken,
+  projectRequestLimiter,
   (req, res, next) => {
     // Handle multer errors before validation
     uploadProjectDocument(req, res, (err) => {

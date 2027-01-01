@@ -17,16 +17,16 @@ function normalizeIp(ip) {
 }
 
 function getClientIp(req) {
-  const cfIp = req.headers?.['cf-connecting-ip'];
-  if (typeof cfIp === 'string' && cfIp.trim()) {
-    return normalizeIp(cfIp.split(',')[0]);
+  // Only trust cf-connecting-ip when explicitly enabled (e.g., origin locked to Cloudflare)
+  if (process.env.TRUST_CLOUDFLARE_IP_HEADER === 'true') {
+    const cfIp = req.headers?.['cf-connecting-ip'];
+    if (typeof cfIp === 'string' && cfIp.trim()) {
+      return normalizeIp(cfIp.split(',')[0]);
+    }
   }
+  // Express with `trust proxy: 1` derives req.ip from the rightmost proxy hop (Render)
   if (req.ip) {
     return normalizeIp(req.ip);
-  }
-  const forwarded = req.headers?.['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return normalizeIp(forwarded.split(',')[0]);
   }
   return normalizeIp(req.socket?.remoteAddress || 'unknown') || 'unknown';
 }

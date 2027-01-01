@@ -235,8 +235,9 @@ describe('Bot protection and spam prevention', () => {
     expect(mockSendAck).toHaveBeenCalledTimes(1);
   });
 
-  test('enforces endpoint rate limiting per cf-connecting-ip', async () => {
+  test('enforces endpoint rate limiting per cf-connecting-ip when trusted and sets Retry-After', async () => {
     process.env.TEST_BOT_RATE_LIMIT = 'true';
+    process.env.TRUST_CLOUDFLARE_IP_HEADER = 'true';
     global.fetch = jest.fn(async () => ({
       ok: true,
       json: async () => ({ success: true }),
@@ -249,7 +250,7 @@ describe('Bot protection and spam prevention', () => {
         .set('cf-connecting-ip', '198.51.100.42')
         .send({
           name: `User ${i}`,
-          email: `user${i}@gmail.com`,
+          email: 'shared.student@gmail.com',
           subject: `Subject ${i}`,
           message: `Unique message body number ${i} for rate limit test.`,
           turnstileToken: `rl-token-${i}`,
@@ -262,12 +263,15 @@ describe('Bot protection and spam prevention', () => {
       .set('cf-connecting-ip', '198.51.100.42')
       .send({
         name: 'User 6',
-        email: 'user6@gmail.com',
+        email: 'shared.student@gmail.com',
         subject: 'Subject 6',
         message: 'Sixth message should be rate limited.',
         turnstileToken: 'rl-token-6',
       });
     expect(blocked.status).toBe(429);
+    expect(blocked.headers['retry-after']).toBeDefined();
+    expect(blocked.body.code).toBe('RATE_LIMIT_EXCEEDED');
+    expect(blocked.body.retryAfterSeconds).toBeGreaterThan(0);
 
     const otherIp = await request(app)
       .post('/api/contact/submit')
@@ -280,6 +284,62 @@ describe('Bot protection and spam prevention', () => {
         turnstileToken: 'rl-token-other',
       });
     expect(otherIp.status).toBe(201);
+  });
+
+  test('ignores spoofed cf-connecting-ip when TRUST_CLOUDFLARE_IP_HEADER is not enabled', () => {
+    delete process.env.TRUST_CLOUDFLARE_IP_HEADER;
+    const { getClientIp } = require('../../src/utils/turnstile');
+    const ip = getClientIp({
+      ip: '192.0.2.50',
+      headers: { 'cf-connecting-ip': '203.0.113.250', 'x-forwarded-for': '198.51.100.1' },
+    });
+    expect(ip).toBe('192.0.2.50');
+  });
+
+  test('emailService retries transient Brevo 503, skips duplicate cooldown, and does not retry 400', async () => {
+    const emailService = jest.requireActual('../../src/services/emailService');
+    process.env.BREVO_API_KEY = 'secret-brevo-key-do-not-log';
+
+    let calls = 0;
+    global.fetch = jest.fn(async () => {
+      calls += 1;
+      if (calls < 3) {
+        return { ok: false, status: 503, statusText: 'Service Unavailable', json: async () => ({ message: 'Temp error' }) };
+      }
+      return { ok: true, status: 201, json: async () => ({ messageId: 'ok-after-retry' }) };
+    });
+
+    const retried = await emailService.sendEmail({
+      to: 'student@gmail.com',
+      subject: 'Retry test',
+      text: 'Body',
+      dedupKey: 'retry-dedup-key',
+      cooldownMs: 60000,
+    });
+    expect(retried.sent).toBe(true);
+    expect(calls).toBe(3);
+
+    const suppressed = await emailService.sendEmail({
+      to: 'student@gmail.com',
+      subject: 'Retry test',
+      text: 'Body',
+      dedupKey: 'retry-dedup-key',
+      cooldownMs: 60000,
+    });
+    expect(suppressed.skipped).toBe(true);
+    expect(suppressed.reason).toBe('cooldown');
+    expect(calls).toBe(3);
+
+    global.fetch = jest.fn(async () => ({
+      ok: false,
+      status: 400,
+      statusText: 'Bad Request',
+      json: async () => ({ message: 'Invalid sender' }),
+    }));
+    await expect(
+      emailService.sendEmail({ to: 'bad@gmail.com', subject: 'No retry', text: 'Body' })
+    ).rejects.toMatchObject({ code: 'EMAIL_SEND_FAILED', deliveryOutcome: 'failed' });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
   });
 
   test('newsletter subscribe rejects bots missing Turnstile or triggering honeypot', async () => {

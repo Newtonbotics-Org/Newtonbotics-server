@@ -9,7 +9,15 @@ const User = require('../models/User');
 const { asyncHandler, ApiError, validationErrorHandler, conflictErrorHandler, authenticationErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
 const { verifyToken, authRateLimit } = require('../middleware/auth');
 const { requireTurnstile } = require('../utils/turnstile');
-const { rejectHoneypot, registerLimiter, otpRequestLimiter } = require('../utils/botProtection');
+const {
+  rejectHoneypot,
+  loginIpLimiter,
+  loginAccountLimiter,
+  registerLimiter,
+  otpRequestLimiter,
+  passwordResetLimiter,
+} = require('../utils/botProtection');
+const { validateAndNormalizeEmail } = require('../utils/contactValidation');
 const logger = require('../utils/logger');
 const { sendPasswordResetEmail, sendPasswordResetOtpEmail } = require('../services/emailService');
 const RoleApproval = require('../models/RoleApproval');
@@ -171,11 +179,16 @@ const changePasswordValidation = [
 // @route   POST /api/auth/register
 // @desc    Register a new user
 // @access  Public
-router.post('/register', registerLimiter, authRateLimit, rejectHoneypot(), requireTurnstile(), registerValidation, asyncHandler(async (req, res) => {
+router.post('/register', registerLimiter, rejectHoneypot(), requireTurnstile(), registerValidation, asyncHandler(async (req, res) => {
   // Check for validation errors
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     throw validationErrorHandler(errors);
+  }
+
+  const emailCheck = validateAndNormalizeEmail(req.body.email);
+  if (!emailCheck.valid) {
+    throw new ApiError(400, emailCheck.error);
   }
 
   const {
@@ -297,7 +310,7 @@ router.post('/register', registerLimiter, authRateLimit, rejectHoneypot(), requi
 // @route   POST /api/auth/login
 // @desc    Authenticate user & get token
 // @access  Public
-router.post('/login', authRateLimit, loginValidation, asyncHandler(async (req, res) => {
+router.post('/login', loginIpLimiter, loginAccountLimiter, loginValidation, asyncHandler(async (req, res) => {
   // Check for validation errors
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -647,7 +660,7 @@ router.post('/logout', asyncHandler(async (req, res) => {
 // @route   POST /api/auth/forgot-password
 // @desc    Send password reset email
 // @access  Public
-router.post('/forgot-password', otpRequestLimiter, authRateLimit, rejectHoneypot(), requireTurnstile(), forgotPasswordValidation, asyncHandler(async (req, res) => {
+router.post('/forgot-password', otpRequestLimiter, rejectHoneypot(), requireTurnstile(), forgotPasswordValidation, asyncHandler(async (req, res) => {
   // Check for validation errors
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -701,7 +714,7 @@ router.post('/forgot-password', otpRequestLimiter, authRateLimit, rejectHoneypot
 // @route   POST /api/auth/reset-password
 // @desc    Reset password with token
 // @access  Public
-router.post('/reset-password', authRateLimit, resetPasswordValidation, asyncHandler(async (req, res) => {
+router.post('/reset-password', passwordResetLimiter, resetPasswordValidation, asyncHandler(async (req, res) => {
   // Check for validation errors
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -801,7 +814,7 @@ function checkInMemoryRateLimit(key, maxCount, windowMs, now = Date.now()) {
 // @route   POST /api/auth/forgot-password-otp
 // @desc    Send 6-digit OTP for password reset
 // @access  Public
-router.post('/forgot-password-otp', otpRequestLimiter, authRateLimit, rejectHoneypot(), requireTurnstile(), sendOtpValidation, asyncHandler(async (req, res) => {
+router.post('/forgot-password-otp', otpRequestLimiter, rejectHoneypot(), requireTurnstile(), sendOtpValidation, asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     throw validationErrorHandler(errors);
@@ -886,7 +899,7 @@ router.post('/forgot-password-otp', otpRequestLimiter, authRateLimit, rejectHone
 // @route   POST /api/auth/verify-reset-otp
 // @desc    Verify OTP and issue short-lived reset token
 // @access  Public
-router.post('/verify-reset-otp', authRateLimit, verifyOtpValidation, asyncHandler(async (req, res) => {
+router.post('/verify-reset-otp', passwordResetLimiter, verifyOtpValidation, asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     throw validationErrorHandler(errors);
@@ -1027,7 +1040,7 @@ router.post('/verify-reset-otp', authRateLimit, verifyOtpValidation, asyncHandle
 // @route   POST /api/auth/reset-password-otp
 // @desc    Reset password using short-lived token from OTP verification
 // @access  Public
-router.post('/reset-password-otp', authRateLimit, resetWithTokenValidation, asyncHandler(async (req, res) => {
+router.post('/reset-password-otp', passwordResetLimiter, resetWithTokenValidation, asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     throw validationErrorHandler(errors);
