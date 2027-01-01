@@ -70,8 +70,24 @@ const BREVO_TIMEOUT_MS = 10000;
 const BREVO_MAX_RETRIES = 2;
 const EMAIL_COOLDOWN_MS = 60 * 1000;
 const emailCooldownMap = new Map();
-const fromEmail = process.env.EMAIL_FROM || process.env.BREVO_SENDER_EMAIL || 'robotics.club@rishihood.edu.in';
-const fromName = process.env.EMAIL_FROM_NAME || 'NewtonBotics';
+const DEFAULT_CLUB_EMAIL = 'robotics.club@rishihood.edu.in';
+const DEFAULT_CLUB_NAME = 'NewtonBotics';
+
+function getSenderConfig() {
+  return {
+    email: (process.env.EMAIL_FROM || process.env.BREVO_SENDER_EMAIL || DEFAULT_CLUB_EMAIL).trim(),
+    name: (process.env.EMAIL_FROM_NAME || DEFAULT_CLUB_NAME).trim(),
+  };
+}
+
+function getReplyToConfig() {
+  return {
+    email: (process.env.EMAIL_REPLY_TO || DEFAULT_CLUB_EMAIL).trim(),
+    name: (process.env.EMAIL_REPLY_TO_NAME || process.env.EMAIL_FROM_NAME || DEFAULT_CLUB_NAME).trim(),
+  };
+}
+
+const fromEmail = getSenderConfig().email;
 
 function sanitizeRecipientForLog(to) {
   const list = Array.isArray(to) ? to : String(to || '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -125,7 +141,18 @@ function isBrevoConfigured() {
   return Boolean(process.env.BREVO_API_KEY?.trim());
 }
 
-async function sendEmail({ to, subject, html, text, attachments = [], dedupKey, cooldownMs }) {
+async function sendEmail({
+  to,
+  subject,
+  html,
+  text,
+  attachments = [],
+  dedupKey,
+  cooldownMs,
+  replyTo,
+  isInternalNotification = false,
+  containsSensitiveContent = false,
+}) {
   if (!isBrevoConfigured()) {
     logger.warn('BREVO_API_KEY not configured. Logging email instead.');
     logger.info(`EMAIL to=${sanitizeRecipientForLog(to)} subject=${subject}`);
@@ -145,10 +172,14 @@ async function sendEmail({ to, subject, html, text, attachments = [], dedupKey, 
     throw new Error('At least one recipient email is required');
   }
 
+  const sender = getSenderConfig();
+  const resolvedReplyTo = replyTo?.email ? replyTo : getReplyToConfig();
+
   const payload = {
-    sender: {
-      name: fromName,
-      email: fromEmail,
+    sender,
+    replyTo: {
+      email: resolvedReplyTo.email,
+      name: resolvedReplyTo.name,
     },
     to: recipients,
     subject,
@@ -200,6 +231,31 @@ async function sendEmail({ to, subject, html, text, attachments = [], dedupKey, 
       }
 
       logger.info(`Email sent via Brevo to ${sanitizeRecipientForLog(to)}: ${data.messageId || 'ok'}`);
+
+      // Optional sanitized outgoing email notification to club mailbox (never for internal notifications or loops)
+      const notifyEnabled = process.env.OUTGOING_EMAIL_NOTIFY_ENABLED === 'true';
+      const clubNotifyEmail = (process.env.ADMIN_NOTIFY_EMAIL || DEFAULT_CLUB_EMAIL).trim().toLowerCase();
+      const alreadyTargetedClub = recipients.some((r) => r.email.toLowerCase() === clubNotifyEmail);
+      if (notifyEnabled && !isInternalNotification && !alreadyTargetedClub && clubNotifyEmail) {
+        const sanitizedRecipient = sanitizeRecipientForLog(to);
+        const safeSubject = containsSensitiveContent ? 'Security / Authentication Email Dispatched' : subject;
+        await sendEmail({
+          to: clubNotifyEmail,
+          subject: `[Club Copy] ${safeSubject}`,
+          html: buildHtml('Outgoing Email Notification', `
+            <p>An automated email was dispatched by NewtonBotics.</p>
+            <p><strong>Recipient:</strong> ${escapeHtml(sanitizedRecipient)}</p>
+            <p><strong>Category:</strong> ${containsSensitiveContent ? 'Security / Authentication (details redacted)' : escapeHtml(subject)}</p>
+          `),
+          text: `Automated email dispatched to ${sanitizedRecipient} (${containsSensitiveContent ? 'Security / Authentication - details redacted' : subject})`,
+          isInternalNotification: true,
+          dedupKey: `club-notify:${sanitizedRecipient}:${safeSubject}`,
+          cooldownMs: 60 * 1000,
+        }).catch((notifyErr) => {
+          logger.warn('Failed to send optional club outgoing notification', { message: notifyErr.message });
+        });
+      }
+
       return { sent: true, ...data };
     } catch (err) {
       if (err.code === 'EMAIL_SEND_FAILED') {
@@ -240,7 +296,7 @@ async function sendPasswordResetEmail({ email, token }) {
     <p><a href="${link}">Click here to reset your password</a>. This link will expire in 1 hour.</p>
   `);
   const text = `Reset your password: ${link}`;
-  return sendEmail({ to: email, subject, html, text });
+  return sendEmail({ to: email, subject, html, text, containsSensitiveContent: true });
 }
 
 async function sendPasswordResetOtpEmail({ email, otp }) {
@@ -258,6 +314,7 @@ async function sendPasswordResetOtpEmail({ email, otp }) {
     text,
     dedupKey: `otp:${String(email).trim().toLowerCase()}:${otp}`,
     cooldownMs: 30 * 1000,
+    containsSensitiveContent: true,
   });
 }
 
@@ -269,7 +326,7 @@ async function sendEnvVaultOtpEmail({ email, otp }) {
     <p>This code expires in 10 minutes. If you didn't request this, secure your admin account immediately.</p>
   `);
   const text = `Your env vault access code is: ${otp} (expires in 10 minutes)`;
-  return sendEmail({ to: email, subject, html, text });
+  return sendEmail({ to: email, subject, html, text, containsSensitiveContent: true });
 }
 
 async function sendRoleAssignedEmail({ email, fullName, role }) {
@@ -311,7 +368,7 @@ async function sendContactNotificationToAdmin({ subject: sub, name, email, messa
     <p>${message}</p>
   `);
   const text = `From: ${name} <${email}>, Subject: ${sub}, Category: ${category || 'General'}, Phone: ${phone || 'Not provided'}, Message: ${message}`;
-  return sendEmail({ to: adminEmail, subject, html, text });
+  return sendEmail({ to: adminEmail, subject, html, text, isInternalNotification: true });
 }
 
 module.exports = {
