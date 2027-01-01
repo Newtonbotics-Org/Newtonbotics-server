@@ -23,6 +23,12 @@ const logger = require('../utils/logger');
 const { sendPasswordResetEmail, sendPasswordResetOtpEmail } = require('../services/emailService');
 const RoleApproval = require('../models/RoleApproval');
 const { isValidAcademicYearSelection } = require('../services/academicYearService');
+const {
+  createRefreshSession,
+  rotateRefreshSession,
+  revokeSessionByToken,
+  revokeAllUserSessions,
+} = require('../services/refreshSessionService');
 
 const router = express.Router();
 router.use((_req, res, next) => {
@@ -259,6 +265,8 @@ router.post('/register', registerLimiter, rejectHoneypot(), requireTurnstile(), 
   const accessToken = user.generateAuthToken();
   const refreshToken = user.generateRefreshToken();
 
+  await createRefreshSession({ userId: user._id, refreshToken, req });
+
   // Store refresh token hash only when Redis is enabled
   if (isRedisEnabled()) {
     const redisClient = getRedisClient();
@@ -372,6 +380,8 @@ router.post('/login', loginIpLimiter, loginAccountLimiter, loginValidation, asyn
   // Generate tokens
   const accessToken = user.generateAuthToken();
   const refreshToken = user.generateRefreshToken();
+
+  await createRefreshSession({ userId: user._id, refreshToken, req });
 
   if (isRedisEnabled()) {
     const redisClient = getRedisClient();
@@ -537,15 +547,15 @@ router.post('/refresh', authRateLimit, asyncHandler(async (req, res) => {
   const { refreshToken } = req.body;
 
   if (!refreshToken) {
-    throw new Error('Refresh token is required');
+    throw authenticationErrorHandler('Refresh token is required');
   }
 
   try {
     // Verify refresh token
     const decoded = jwt.verify(refreshToken, process.env.JWT_SECRET);
-    
+
     if (decoded.type !== 'refresh') {
-      throw new Error('Invalid token type');
+      throw authenticationErrorHandler('Invalid token type');
     }
 
     // If Redis is enabled, optionally validate against stored hash
@@ -553,23 +563,31 @@ router.post('/refresh', authRateLimit, asyncHandler(async (req, res) => {
       const redisClient = getRedisClient();
       const storedTokenHash = await redisClient.get(`refresh_token:${decoded.sub}`);
       if (!storedTokenHash) {
-        throw new Error('Refresh token not found or expired');
+        throw authenticationErrorHandler('Refresh token not found or expired');
       }
       const isValidToken = await bcrypt.compare(refreshToken, storedTokenHash);
       if (!isValidToken) {
-        throw new Error('Invalid refresh token');
+        throw authenticationErrorHandler('Invalid refresh token');
       }
     }
 
     // Get user
     const user = await User.findById(decoded.sub);
     if (!user || user.isActive === false) {
-      throw new Error('User not found or inactive');
+      throw authenticationErrorHandler('User not found or inactive');
     }
 
-    // Generate new tokens
-    const newAccessToken = user.generateAuthToken();
-    const newRefreshToken = user.generateRefreshToken();
+    const rotated = await rotateRefreshSession({ refreshToken, decoded, user, req });
+    if (!rotated.ok) {
+      return res.status(rotated.status || 401).json({
+        success: false,
+        code: rotated.code || 'REFRESH_FAILED',
+        message: rotated.message || 'Refresh failed',
+      });
+    }
+
+    const newAccessToken = rotated.accessToken;
+    const newRefreshToken = rotated.refreshToken;
 
     if (isRedisEnabled()) {
       const redisClient = getRedisClient();
@@ -601,10 +619,10 @@ router.post('/refresh', authRateLimit, asyncHandler(async (req, res) => {
 
   } catch (error) {
     if (error.name === 'JsonWebTokenError') {
-      throw new Error('Invalid refresh token');
+      throw authenticationErrorHandler('Invalid refresh token');
     }
     if (error.name === 'TokenExpiredError') {
-      throw new Error('Refresh token expired');
+      throw authenticationErrorHandler('Refresh token expired');
     }
     throw error;
   }
@@ -627,6 +645,8 @@ router.post('/logout', asyncHandler(async (req, res) => {
     if (decoded.type !== 'refresh') {
       throw new Error('Invalid token type');
     }
+
+    await revokeSessionByToken(refreshToken, 'user_logout');
 
     if (isRedisEnabled()) {
       const redisClient = getRedisClient();
@@ -1099,6 +1119,8 @@ router.post('/reset-password-otp', passwordResetLimiter, resetWithTokenValidatio
     user.passwordHash = newPassword;
     await user.save();
 
+    await revokeAllUserSessions(user._id, 'password_reset');
+
     if (isRedisEnabled()) {
       const redisClient = getRedisClient();
       await redisClient.del(`refresh_token:${user._id}`);
@@ -1158,6 +1180,8 @@ router.post('/change-password', verifyToken, changePasswordValidation, asyncHand
   // Update password
   user.passwordHash = newPassword;
   await user.save();
+
+  await revokeAllUserSessions(user._id, 'password_changed');
 
   // Revoke tokens where possible
   if (isRedisEnabled()) {

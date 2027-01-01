@@ -305,7 +305,9 @@ userSchema.methods.generateAuthToken = function() {
 userSchema.methods.generateRefreshToken = function() {
   const payload = {
     sub: this._id,
-    type: 'refresh'
+    type: 'refresh',
+    sessionManaged: true,
+    jti: require('crypto').randomUUID()
   };
 
   return jwt.sign(payload, process.env.JWT_SECRET, {

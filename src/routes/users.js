@@ -16,6 +16,7 @@ const {
 } = require('../middleware/auth');
 const { asSafeString } = require('../utils/querySafety');
 const { authenticatedReadLimiter, adminMutationLimiter } = require('../utils/botProtection');
+const { revokeAllUserSessions } = require('../services/refreshSessionService');
 const logger = require('../utils/logger');
 const { getAcademicYearStatus, isValidAcademicYearSelection } = require('../services/academicYearService');
 const Project = require('../models/Project');
@@ -896,6 +897,7 @@ router.delete('/:id', requireAdmin, asyncHandler(async (req, res) => {
   // Soft delete - mark as inactive instead of removing
   user.isActive = false;
   await user.save();
+  await revokeAllUserSessions(id, 'account_deactivated');
 
   // Log user deactivation
   logger.info(`User deactivated by admin ${req.user.id}`, {
@@ -1071,6 +1073,7 @@ router.put('/:id/subroles', requireAdmin, [
   // Update subroles
   user.subroles = subroles;
   await user.save();
+  await revokeAllUserSessions(id, 'subroles_updated');
 
   // Log subrole update by admin (without sensitive PII)
   logger.info(`User subroles updated by admin ${req.user.id}`, {
