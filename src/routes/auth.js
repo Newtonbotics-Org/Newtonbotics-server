@@ -25,6 +25,10 @@ const RoleApproval = require('../models/RoleApproval');
 const { isValidAcademicYearSelection } = require('../services/academicYearService');
 
 const router = express.Router();
+router.use((_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+});
 
 // Validation rules
 const registerValidation = [

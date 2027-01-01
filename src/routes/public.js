@@ -10,6 +10,12 @@ const { HIDDEN_SUBROLES, filterPublicSubroles } = require('../config/adminPermis
 const { publicReadLimiter } = require('../utils/botProtection');
 
 router.use(publicReadLimiter);
+router.use((req, res, next) => {
+  if (req.method === 'GET') {
+    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+  }
+  next();
+});
 const { asSafeString } = require('../utils/querySafety');
 
 // Helper function to check database connection

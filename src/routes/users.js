@@ -15,6 +15,7 @@ const {
   isLabMember,
 } = require('../middleware/auth');
 const { asSafeString } = require('../utils/querySafety');
+const { authenticatedReadLimiter, adminMutationLimiter } = require('../utils/botProtection');
 const logger = require('../utils/logger');
 const { getAcademicYearStatus, isValidAcademicYearSelection } = require('../services/academicYearService');
 const Project = require('../models/Project');
@@ -32,6 +33,13 @@ const isSameId = (a, b) => Boolean(a && b && String(a) === String(b));
 
 // Apply authentication middleware to all routes except public endpoints we define explicitly
 router.use(verifyToken);
+router.use((req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  if (req.method === 'GET') {
+    return authenticatedReadLimiter(req, res, next);
+  }
+  return adminMutationLimiter(req, res, next);
+});
 
 // Validation rules
 const EDITABLE_PROFILE_FIELDS = [

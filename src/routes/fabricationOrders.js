@@ -69,8 +69,26 @@ const requireFabricationFinanceOrAdmin = (req, res, next) => {
 const fabricationManagersOnly = [verifyToken, requireFabricationManager];
 const fabricationFinanceOrAdminOnly = [verifyToken, requireFabricationFinanceOrAdmin];
 
+router.use('/admin', (req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  if (req.method === 'GET') {
+    if (req.query?.export === 'true' || req.path === '/expiry-dry-run') {
+      return exportLimiter(req, res, next);
+    }
+    return authenticatedReadLimiter(req, res, next);
+  }
+  return adminMutationLimiter(req, res, next);
+});
+
 const { requireTurnstile, getClientIp } = require('../utils/turnstile');
-const { rejectHoneypot, createDuplicateGuard } = require('../utils/botProtection');
+const {
+  rejectHoneypot,
+  createDuplicateGuard,
+  authenticatedReadLimiter,
+  adminMutationLimiter,
+  exportLimiter,
+} = require('../utils/botProtection');
+const { enforceIdempotency } = require('../middleware/idempotency');
 
 const orderDuplicateGuard = createDuplicateGuard({
   ttlMs: 2 * 60 * 1000,
@@ -271,6 +289,7 @@ router.post(
   orderSubmitLimiter,
   rejectHoneypot(),
   requireTurnstile(),
+  enforceIdempotency(),
   orderDuplicateGuard,
   createOrderValidators,
   asyncHandler(async (req, res) => {
@@ -948,6 +967,7 @@ router.put(
 router.post(
   '/admin/:id/confirm-payment',
   ...fabricationFinanceOrAdminOnly,
+  enforceIdempotency({ cleanupOnServerError: false }),
   [
     param('id').isMongoId(),
     body('amount').optional({ nullable: true }).isFloat({ gt: 0, max: 10000000 }),
@@ -1099,6 +1119,7 @@ router.post(
 router.post(
   '/admin/:id/refund',
   ...fabricationFinanceOrAdminOnly,
+  enforceIdempotency({ cleanupOnServerError: false }),
   [
     param('id').isMongoId(),
     body('amount').isFloat({ gt: 0, max: 10000000 }),

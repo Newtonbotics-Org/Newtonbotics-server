@@ -2,7 +2,16 @@ const express = require('express');
 const { body, param, query, validationResult } = require('express-validator');
 const router = express.Router();
 const { verifyToken, requireAdminPageAccess, hasAdminPagePermission } = require('../middleware/auth');
-const { projectRequestLimiter } = require('../utils/botProtection');
+const { projectRequestLimiter, authenticatedReadLimiter, adminMutationLimiter } = require('../utils/botProtection');
+const { enforceIdempotency } = require('../middleware/idempotency');
+
+router.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    return authenticatedReadLimiter(req, res, next);
+  }
+  return adminMutationLimiter(req, res, next);
+});
 
 const {
   REQUEST_TYPES,
@@ -521,6 +530,7 @@ router.post(
       next();
     });
   },
+  enforceIdempotency({ scope: 'project-request:create' }),
   projectRequestCreateValidators,
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);

@@ -3,6 +3,8 @@ const { body, query, validationResult } = require('express-validator');
 const { verifyToken } = require('../middleware/auth');
 const { asyncHandler, validationErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
 const { hasFullAdminAccess, hasSubrole } = require('../config/adminPermissions');
+const { authenticatedReadLimiter, adminMutationLimiter } = require('../utils/botProtection');
+const { enforceIdempotency } = require('../middleware/idempotency');
 const BudgetTransaction = require('../models/BudgetTransaction');
 const {
   initializeBudget,
@@ -11,6 +13,14 @@ const {
 } = require('../services/budgetService');
 
 const router = express.Router();
+
+router.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    return authenticatedReadLimiter(req, res, next);
+  }
+  return adminMutationLimiter(req, res, next);
+});
 
 function canManageBudget(user) {
   return hasFullAdminAccess(user) || hasSubrole(user, 'finance_manager');
@@ -64,6 +74,7 @@ router.post(
   '/initialize',
   verifyToken,
   requireBudgetAccess,
+  enforceIdempotency({ cleanupOnServerError: false }),
   [
     body('openingBalance').isFloat({ min: 0, max: 100000000 }).withMessage('Valid opening balance is required'),
     body('reason').optional({ nullable: true }).isString().trim().isLength({ max: 500 }),
@@ -92,6 +103,7 @@ router.post(
   '/adjustments',
   verifyToken,
   requireBudgetAccess,
+  enforceIdempotency({ cleanupOnServerError: false }),
   [
     body('direction').isIn(['credit', 'debit']).withMessage('Direction must be credit or debit'),
     body('amount').isFloat({ gt: 0, max: 100000000 }).withMessage('Amount must be greater than zero'),
