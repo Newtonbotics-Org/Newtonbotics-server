@@ -12,6 +12,7 @@ const hpp = require('hpp');
 require('dotenv').config();
 
 const { connectDB, getConnectionStatus } = require('./config/database');
+const { scheduleUnpaidOrderExpiryCleanup } = require('./services/fabricationOrderExpiryService');
 const { setupSocketIO } = require('./config/socket');
 const { createCorsOptions } = require('./config/cors');
 const { getClientIp } = require('./utils/turnstile');
@@ -319,9 +320,13 @@ if (!process.env.VERCEL && process.env.NODE_ENV !== 'test') {
     logger.info(`🔗 Health Check: http://${HOST}:${PORT}/health`);
   });
 
-  connectDB().catch((err) => {
-    logger.warn('Starting without MongoDB connection:', err?.message || err);
-  });
+  connectDB()
+    .then(() => {
+      scheduleUnpaidOrderExpiryCleanup();
+    })
+    .catch((err) => {
+      logger.warn('Starting without MongoDB connection:', err?.message || err);
+    });
 
   const gracefulShutdown = (signal) => {
     logger.info(`${signal} received, shutting down gracefully`);
