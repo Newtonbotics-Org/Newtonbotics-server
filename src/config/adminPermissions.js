@@ -14,7 +14,7 @@ const ADMIN_ROLE_PAGE_MATRIX = Object.freeze({
   finance_manager: ['dashboard', 'inventory', 'project_inventory', 'orders', 'reimbursements', 'budget', 'project_requests'],
   social_media_manager: ['dashboard', 'events', 'news', 'achievements', 'media', 'contact'],
   inventory_manager: ['dashboard', 'events', 'inventory', 'project_inventory', 'project_requests'],
-  fabrication_manager: ['dashboard', 'orders'],
+  fabrication_manager: ['orders'],
 });
 
 function normalizeSubrole(value) {

@@ -170,7 +170,7 @@ subroleSchema.statics.seedDefaultSubroles = async function(adminUserId) {
     
     // Lab Operations
     { name: 'inventory_manager', displayName: 'Inventory Manager', category: 'lab_operations', description: 'Manages lab inventory' },
-    { name: 'fabrication_manager', displayName: 'Fabrication Manager', category: 'lab_operations', description: 'Manages 3D printing and laser engraving fabrication orders', isHidden: true },
+    { name: 'fabrication_manager', displayName: 'Fabrication Manager', category: 'management_leadership', description: 'Manages 3D printing and laser engraving fabrication orders', isHidden: true },
     { name: 'equipment_specialist', displayName: 'Equipment Specialist', category: 'lab_operations', description: 'Specializes in equipment management' },
     { name: 'safety_officer', displayName: 'Safety Officer', category: 'lab_operations', description: 'Ensures lab safety' },
     { name: 'quality_assurance', displayName: 'Quality Assurance', category: 'lab_operations', description: 'Ensures quality standards' },
@@ -242,6 +242,21 @@ subroleSchema.statics.seedDefaultSubroles = async function(adminUserId) {
     }));
     
     await this.insertMany(subrolesWithCreator);
+  }
+
+  // Idempotently ensure existing fabrication_manager record keeps required category & hidden flag
+  // without overwriting existing permissions or active status.
+  if (existingNames.includes('fabrication_manager')) {
+    await this.updateOne(
+      { name: 'fabrication_manager' },
+      {
+        $set: {
+          displayName: 'Fabrication Manager',
+          category: 'management_leadership',
+          isHidden: true,
+        },
+      }
+    );
   }
   
   return newSubroles.length;

@@ -113,14 +113,13 @@ function buildApp() {
 }
 
 describe('Hidden fabrication_manager subrole RBAC & visibility', () => {
-  test('grants only dashboard and orders permissions without full admin privileges', () => {
+  test('grants only orders permission without dashboard or full admin privileges', () => {
     const fabUser = { role: 'team_member', subroles: ['fabrication_manager'] };
 
     expect(hasFullAdminAccess(fabUser)).toBe(false);
-    expect(hasAdminPagePermission(fabUser, 'dashboard')).toBe(true);
     expect(hasAdminPagePermission(fabUser, 'orders')).toBe(true);
 
-    for (const deniedPage of ['users', 'subroles', 'settings', 'budget', 'inventory', 'projects', 'project_requests', 'env_vault']) {
+    for (const deniedPage of ['dashboard', 'users', 'subroles', 'settings', 'budget', 'inventory', 'projects', 'project_requests', 'env_vault']) {
       expect(hasAdminPagePermission(fabUser, deniedPage)).toBe(false);
     }
   });
@@ -163,6 +162,52 @@ describe('Hidden fabrication_manager subrole RBAC & visibility', () => {
       .set('Authorization', `Bearer ${fabToken}`)
       .send({ subroles: ['lab_president'] });
     expect(assignRes.status).toBe(403);
+  });
+
+  test('blocks fabrication_manager from financial, payment-config, refund, and delete endpoints with 403', async () => {
+    const app = buildApp();
+    const fabToken = makeToken('507f1f77bcf86cd799439001');
+    const orderId = '507f1f77bcf86cd799439099';
+
+    const paymentConfigRes = await request(app)
+      .put('/api/fabrication-orders/admin/payment-config')
+      .set('Authorization', `Bearer ${fabToken}`)
+      .send({ paymentInstructions: 'Hacked' });
+    expect(paymentConfigRes.status).toBe(403);
+
+    const confirmPaymentRes = await request(app)
+      .post(`/api/fabrication-orders/admin/${orderId}/confirm-payment`)
+      .set('Authorization', `Bearer ${fabToken}`)
+      .send({ amount: 499 });
+    expect(confirmPaymentRes.status).toBe(403);
+
+    const refundRes = await request(app)
+      .post(`/api/fabrication-orders/admin/${orderId}/refund`)
+      .set('Authorization', `Bearer ${fabToken}`)
+      .send({ amount: 100, reason: 'Unauthorized refund' });
+    expect(refundRes.status).toBe(403);
+
+    const deleteRes = await request(app)
+      .delete(`/api/fabrication-orders/admin/${orderId}`)
+      .set('Authorization', `Bearer ${fabToken}`)
+      .send({ reason: 'Unauthorized delete' });
+    expect(deleteRes.status).toBe(403);
+  });
+
+  test('revoking fabrication_manager in DB immediately blocks subsequent API calls with 403', async () => {
+    const app = buildApp();
+    const fabToken = makeToken('507f1f77bcf86cd799439001');
+    const originalUser = mockUsers.get('507f1f77bcf86cd799439001');
+    mockUsers.set('507f1f77bcf86cd799439001', { ...originalUser, subroles: [] });
+
+    try {
+      const res = await request(app)
+        .get('/api/fabrication-orders/admin')
+        .set('Authorization', `Bearer ${fabToken}`);
+      expect(res.status).toBe(403);
+    } finally {
+      mockUsers.set('507f1f77bcf86cd799439001', originalUser);
+    }
   });
 
   test('GET /api/subroles/active exposes fabrication_manager only to authorized admins', async () => {

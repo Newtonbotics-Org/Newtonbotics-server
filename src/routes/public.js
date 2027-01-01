@@ -7,6 +7,9 @@ const { asyncHandler } = require('../middleware/errorHandler');
 const { getConnectionStatus } = require('../config/database');
 const { getAcademicYearStatus } = require('../services/academicYearService');
 const { HIDDEN_SUBROLES, filterPublicSubroles } = require('../config/adminPermissions');
+const { publicReadLimiter } = require('../utils/botProtection');
+
+router.use(publicReadLimiter);
 const { asSafeString } = require('../utils/querySafety');
 
 // Helper function to check database connection

@@ -15,6 +15,7 @@ const {
   loginAccountLimiter,
   registerLimiter,
   otpRequestLimiter,
+  otpVerifyLimiter,
   passwordResetLimiter,
 } = require('../utils/botProtection');
 const { validateAndNormalizeEmail } = require('../utils/contactValidation');
@@ -899,7 +900,7 @@ router.post('/forgot-password-otp', otpRequestLimiter, rejectHoneypot(), require
 // @route   POST /api/auth/verify-reset-otp
 // @desc    Verify OTP and issue short-lived reset token
 // @access  Public
-router.post('/verify-reset-otp', passwordResetLimiter, verifyOtpValidation, asyncHandler(async (req, res) => {
+router.post('/verify-reset-otp', otpVerifyLimiter, verifyOtpValidation, asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     throw validationErrorHandler(errors);

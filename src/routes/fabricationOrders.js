@@ -30,10 +30,14 @@ const logger = require('../utils/logger');
 
 const router = express.Router();
 
-const { hasAdminPagePermission } = require('../config/adminPermissions');
+const { hasAdminPagePermission, hasFullAdminAccess, hasSubrole } = require('../config/adminPermissions');
 
 function canManageFabricationOrders(user) {
   return hasAdminPagePermission(user, 'orders');
+}
+
+function canManageFabricationFinance(user) {
+  return hasFullAdminAccess(user) || hasSubrole(user, 'finance_manager');
 }
 
 const requireFabricationManager = (req, res, next) => {
@@ -49,7 +53,21 @@ const requireFabricationManager = (req, res, next) => {
   next();
 };
 
+const requireFabricationFinanceOrAdmin = (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({ success: false, message: 'Authentication required' });
+  }
+  if (!canManageFabricationFinance(req.user)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Access denied. Requires Admin, President, Vice-President, or Finance Manager role for financial or deletion actions.',
+    });
+  }
+  next();
+};
+
 const fabricationManagersOnly = [verifyToken, requireFabricationManager];
+const fabricationFinanceOrAdminOnly = [verifyToken, requireFabricationFinanceOrAdmin];
 
 const { requireTurnstile, getClientIp } = require('../utils/turnstile');
 const { rejectHoneypot, createDuplicateGuard } = require('../utils/botProtection');
@@ -70,8 +88,8 @@ const orderDuplicateGuard = createDuplicateGuard({
 });
 
 const orderSubmitLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 15,
+  windowMs: parseInt(process.env.ORDER_RATE_LIMIT_WINDOW_MS, 10) || 60 * 60 * 1000,
+  max: parseInt(process.env.ORDER_RATE_LIMIT_MAX, 10) || 10,
   standardHeaders: true,
   legacyHeaders: false,
   keyGenerator: (req) => getClientIp(req),
@@ -521,7 +539,7 @@ router.get(
 
 router.put(
   '/admin/payment-config',
-  ...fabricationManagersOnly,
+  ...fabricationFinanceOrAdminOnly,
   [
     body('paymentQrUrl')
       .optional({ nullable: true, checkFalsy: true })
@@ -929,7 +947,7 @@ router.put(
 // Admin: Manually confirm payment receipt (supports full and partial payments, integrated with budget ledger)
 router.post(
   '/admin/:id/confirm-payment',
-  ...fabricationManagersOnly,
+  ...fabricationFinanceOrAdminOnly,
   [
     param('id').isMongoId(),
     body('amount').optional({ nullable: true }).isFloat({ gt: 0, max: 10000000 }),
@@ -1080,7 +1098,7 @@ router.post(
 // Admin: Record refund / payment reversal (creates linked debit in budget ledger without deleting history)
 router.post(
   '/admin/:id/refund',
-  ...fabricationManagersOnly,
+  ...fabricationFinanceOrAdminOnly,
   [
     param('id').isMongoId(),
     body('amount').isFloat({ gt: 0, max: 10000000 }),
@@ -1341,7 +1359,7 @@ function computeFilamentUsageSummary(orders) {
 // Admin: Soft delete a fabrication order (preserves audit trail and related financial records)
 router.delete(
   '/admin/:id',
-  ...fabricationManagersOnly,
+  ...fabricationFinanceOrAdminOnly,
   [
     param('id').isMongoId(),
     body('reason').optional({ nullable: true }).isString().trim().isLength({ max: 500 }),
