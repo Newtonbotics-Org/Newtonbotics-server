@@ -1,5 +1,6 @@
 const express = require('express');
 const request = require('supertest');
+const { getAcademicStartYear } = require('../../src/services/academicYearService');
 const { errorHandler } = require('../../src/middleware/errorHandler');
 
 jest.mock('../../src/middleware/auth', () => ({
@@ -178,13 +179,13 @@ describe('PUT /api/users/profile security & mass assignment protection', () => {
     const userDoc = makeUserDoc({ academicStartYear: 2024, yearOfStudy: 2 });
     User.findById.mockResolvedValue(userDoc);
 
-    const currentYear = new Date().getFullYear();
+    const currentAcademicStartYear = getAcademicStartYear();
     const res = await request(createApp())
       .put('/api/users/profile')
       .set('Authorization', 'Bearer student-token')
       .send({
         firstName: 'Grace',
-        academicStartYear: currentYear,
+        academicStartYear: currentAcademicStartYear,
         yearOfStudy: 1,
       });
 
