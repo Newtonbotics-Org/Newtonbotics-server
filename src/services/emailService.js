@@ -66,8 +66,37 @@ function resolvePaymentQrForEmail(paymentQrUrl) {
 }
 
 const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
+const BREVO_TIMEOUT_MS = 10000;
+const BREVO_MAX_RETRIES = 2;
+const EMAIL_COOLDOWN_MS = 60 * 1000;
+const emailCooldownMap = new Map();
 const fromEmail = process.env.EMAIL_FROM || process.env.BREVO_SENDER_EMAIL || 'robotics.club@rishihood.edu.in';
 const fromName = process.env.EMAIL_FROM_NAME || 'NewtonBotics';
+
+function sanitizeRecipientForLog(to) {
+  const list = Array.isArray(to) ? to : String(to || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (list.length === 0) return 'none';
+  if (list.length > 1) return `${list.length} recipients`;
+  const email = String(list[0]);
+  const atIdx = email.indexOf('@');
+  return atIdx > 0 ? `***@${email.slice(atIdx + 1)}` : 'redacted';
+}
+
+function shouldSuppressByCooldown(dedupKey, cooldownMs = EMAIL_COOLDOWN_MS) {
+  if (!dedupKey || cooldownMs <= 0) return false;
+  const now = Date.now();
+  for (const [k, exp] of emailCooldownMap.entries()) {
+    if (exp <= now) emailCooldownMap.delete(k);
+  }
+  const existing = emailCooldownMap.get(dedupKey);
+  if (existing && existing > now) return true;
+  if (emailCooldownMap.size >= 2000) {
+    const oldest = emailCooldownMap.keys().next().value;
+    if (oldest) emailCooldownMap.delete(oldest);
+  }
+  emailCooldownMap.set(dedupKey, now + cooldownMs);
+  return false;
+}
 
 function getFrontendBaseUrl() {
   const configured = (process.env.FRONTEND_URL || process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
@@ -96,11 +125,19 @@ function isBrevoConfigured() {
   return Boolean(process.env.BREVO_API_KEY?.trim());
 }
 
-async function sendEmail({ to, subject, html, text, attachments = [] }) {
+async function sendEmail({ to, subject, html, text, attachments = [], dedupKey, cooldownMs }) {
   if (!isBrevoConfigured()) {
     logger.warn('BREVO_API_KEY not configured. Logging email instead.');
-    logger.info(`EMAIL to=${to} subject=${subject}\n${text || html}`);
+    logger.info(`EMAIL to=${sanitizeRecipientForLog(to)} subject=${subject}`);
     return { sent: false, mocked: true };
+  }
+
+  if (shouldSuppressByCooldown(dedupKey, cooldownMs)) {
+    logger.info('Skipped duplicate email within cooldown window', {
+      recipient: sanitizeRecipientForLog(to),
+      subject,
+    });
+    return { sent: false, skipped: true, reason: 'cooldown' };
   }
 
   const recipients = parseRecipients(to);
@@ -125,40 +162,63 @@ async function sendEmail({ to, subject, html, text, attachments = [] }) {
       .map((item) => ({ name: item.name, content: item.content }));
   }
 
-  try {
-    const response = await fetch(BREVO_API_URL, {
-      method: 'POST',
-      headers: {
-        'api-key': process.env.BREVO_API_KEY,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
+  for (let attempt = 0; attempt <= BREVO_MAX_RETRIES; attempt += 1) {
+    try {
+      const response = await fetch(BREVO_API_URL, {
+        method: 'POST',
+        headers: {
+          'api-key': process.env.BREVO_API_KEY,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(BREVO_TIMEOUT_MS),
+      });
 
-    const data = await response.json().catch(() => ({}));
+      const data = await response.json().catch(() => ({}));
 
-    if (!response.ok) {
-      const message = data?.message || data?.code || response.statusText;
-      logger.error(`Brevo email failed: ${message}`, data);
-      const error = new Error(`Email delivery failed: ${message}`);
-      error.code = 'EMAIL_SEND_FAILED';
-      error.statusCode = response.status;
-      error.deliveryOutcome = response.status >= 500 || response.status === 408 || response.status === 429
-        ? 'uncertain'
-        : 'failed';
-      throw error;
-    }
+      if (!response.ok) {
+        const message = data?.message || data?.code || response.statusText;
+        const isTransient = response.status >= 500 || response.status === 408 || response.status === 429;
+        if (isTransient && attempt < BREVO_MAX_RETRIES) {
+          if (process.env.NODE_ENV !== 'test') {
+            await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+          }
+          continue;
+        }
+        logger.error('Brevo email failed', {
+          statusCode: response.status,
+          code: data?.code || 'BREVO_ERROR',
+          message,
+          recipient: sanitizeRecipientForLog(to),
+        });
+        const error = new Error(`Email delivery failed: ${message}`);
+        error.code = 'EMAIL_SEND_FAILED';
+        error.statusCode = response.status;
+        error.deliveryOutcome = isTransient ? 'uncertain' : 'failed';
+        throw error;
+      }
 
-    logger.info(`Email sent via Brevo to ${to}: ${data.messageId || 'ok'}`);
-    return { sent: true, ...data };
-  } catch (err) {
-    if (err.code === 'EMAIL_SEND_FAILED') {
+      logger.info(`Email sent via Brevo to ${sanitizeRecipientForLog(to)}: ${data.messageId || 'ok'}`);
+      return { sent: true, ...data };
+    } catch (err) {
+      if (err.code === 'EMAIL_SEND_FAILED') {
+        throw err;
+      }
+      if (attempt < BREVO_MAX_RETRIES) {
+        if (process.env.NODE_ENV !== 'test') {
+          await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+        }
+        continue;
+      }
+      err.deliveryOutcome = 'uncertain';
+      logger.error('Brevo email request failed', {
+        name: err.name,
+        message: err.message,
+        recipient: sanitizeRecipientForLog(to),
+      });
       throw err;
     }
-    err.deliveryOutcome = 'uncertain';
-    logger.error('Brevo email request failed:', err);
-    throw err;
   }
 }
 
@@ -191,7 +251,14 @@ async function sendPasswordResetOtpEmail({ email, otp }) {
     <p>This code expires in 10 minutes. If you didn't request this, you can safely ignore this email.</p>
   `);
   const text = `Your password reset code is: ${otp} (expires in 10 minutes)`;
-  return sendEmail({ to: email, subject, html, text });
+  return sendEmail({
+    to: email,
+    subject,
+    html,
+    text,
+    dedupKey: `otp:${String(email).trim().toLowerCase()}:${otp}`,
+    cooldownMs: 30 * 1000,
+  });
 }
 
 async function sendEnvVaultOtpEmail({ email, otp }) {
@@ -222,7 +289,14 @@ async function sendContactAcknowledgement({ name, email }) {
     <p>We have received your message and will get back to you shortly.</p>
   `);
   const text = `Hi ${name || ''}, we received your message and will reply soon.`;
-  return sendEmail({ to: email, subject, html, text });
+  return sendEmail({
+    to: email,
+    subject,
+    html,
+    text,
+    dedupKey: `contact-ack:${String(email).trim().toLowerCase()}`,
+    cooldownMs: 60 * 1000,
+  });
 }
 
 async function sendContactNotificationToAdmin({ subject: sub, name, email, message, phone, category }) {
