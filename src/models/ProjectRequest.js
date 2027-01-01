@@ -215,6 +215,10 @@ projectRequestSchema.statics.getAllAuditTrails = function(limit = 100, skip = 0)
     .sort({ 'auditTrail.performedAt': -1 });
 };
 
+projectRequestSchema.index({ isDeleted: 1, status: 1, createdAt: -1 });
+projectRequestSchema.index({ submittedBy: 1, isDeleted: 1, createdAt: -1 });
+projectRequestSchema.index({ isDeleted: 1, requestType: 1, createdAt: -1 });
+
 module.exports = mongoose.model('ProjectRequest', projectRequestSchema);
 
 

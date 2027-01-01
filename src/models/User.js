@@ -244,6 +244,8 @@ userSchema.index({ department: 1 });
 userSchema.index({ isActive: 1 });
 userSchema.index({ createdAt: 1 });
 userSchema.index({ 'skills': 1 });
+userSchema.index({ isActive: 1, role: 1, createdAt: -1 });
+userSchema.index({ subroles: 1, isActive: 1 });
 
 // Text index for search
 userSchema.index({

@@ -1,4 +1,5 @@
 const logger = require('../utils/logger');
+const { captureServerError } = require('../utils/errorTracker');
 
 // Custom error class for API errors
 class ApiError extends Error {
@@ -115,6 +116,16 @@ const errorHandler = (err, req, res, _next) => {
     );
   } catch (_) {
     // Never block response on logging errors
+  }
+
+  // Capture 5xx errors in external error tracker (best-effort, non-blocking, sanitized)
+  if (statusCode >= 500) {
+    captureServerError(err, {
+      requestId: req.requestId,
+      method: req.method,
+      path: req.originalUrl,
+      statusCode,
+    });
   }
 
   // Send error response

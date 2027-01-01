@@ -13,6 +13,16 @@ const {
 } = require('../middleware/errorHandler');
 const { hasFullAdminAccess, hasSubrole } = require('../config/adminPermissions');
 const { recordLedgerEntry, toPaise } = require('../services/budgetService');
+const { enforceIdempotency } = require('../middleware/idempotency');
+const { authenticatedReadLimiter, adminMutationLimiter } = require('../utils/botProtection');
+
+router.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    return authenticatedReadLimiter(req, res, next);
+  }
+  return adminMutationLimiter(req, res, next);
+});
 
 function generateReimbursementId() {
   const year = new Date().getFullYear();
@@ -44,6 +54,7 @@ router.post(
   '/',
   verifyToken,
   requireTeamMember,
+  enforceIdempotency({ scope: 'reimbursement:create' }),
   [
     body('areaType').optional().isIn(['project', 'event', 'general']),
     body('projectId').optional({ nullable: true, checkFalsy: true }).isMongoId(),

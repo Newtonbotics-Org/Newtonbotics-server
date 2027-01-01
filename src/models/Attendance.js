@@ -66,6 +66,7 @@ const attendanceSchema = new mongoose.Schema(
 );
 
 attendanceSchema.index({ userId: 1, date: 1 }, { unique: true });
+attendanceSchema.index({ date: -1 });
 
 attendanceSchema.pre('save', function(next) {
   if (this.date instanceof Date && !Number.isNaN(this.date.getTime())) {
