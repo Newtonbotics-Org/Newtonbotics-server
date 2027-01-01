@@ -140,6 +140,17 @@ app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, '../public/index.html'));
 });
 
+let isShuttingDown = false;
+
+// Lightweight process liveness check (no database query, exempt from rate limiting)
+app.get('/health/live', (_req, res) => {
+  res.status(isShuttingDown ? 503 : 200).json({
+    status: isShuttingDown ? 'SHUTTING_DOWN' : 'OK',
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime(),
+  });
+});
+
 // Health check endpoint (liveness)
 app.get('/health', async (req, res) => {
   const db = getConnectionStatus();
@@ -156,10 +167,10 @@ app.get('/health', async (req, res) => {
   });
 });
 
-// Readiness check endpoint (returns 503 when database is unavailable)
+// Readiness check endpoint (returns 503 when database is unavailable or shutting down)
 app.get('/health/ready', async (req, res) => {
   const db = getConnectionStatus();
-  const ready = Boolean(db.isConnected);
+  const ready = !isShuttingDown && Boolean(db.isConnected);
   res.status(ready ? 200 : 503).json({
     status: ready ? 'OK' : 'NOT_READY',
     timestamp: new Date().toISOString(),
@@ -329,6 +340,7 @@ if (!process.env.VERCEL && process.env.NODE_ENV !== 'test') {
     });
 
   const gracefulShutdown = (signal) => {
+    isShuttingDown = true;
     logger.info(`${signal} received, shutting down gracefully`);
     server.close(async () => {
       try {
