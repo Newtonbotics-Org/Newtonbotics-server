@@ -38,7 +38,7 @@ const requireProjectRequestApprover = (req, _res, next) => {
 const ProjectRequest = require('../models/ProjectRequest');
 const User = require('../models/User');
 const { asyncHandler, validationErrorHandler, notFoundErrorHandler, authorizationErrorHandler } = require('../middleware/errorHandler');
-const { uploadProjectDocument } = require('../utils/upload');
+const { uploadProjectDocument, validateProjectDocumentFile } = require('../utils/upload');
 const { isSafeHttpUrl } = require('../utils/querySafety');
 const { pickFields } = require('../utils/pickFields');
 
@@ -521,11 +521,22 @@ router.post(
     // Handle multer errors before validation
     uploadProjectDocument(req, res, (err) => {
       if (err) {
-        return res.status(400).json({
+        const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+        return res.status(status).json({
           success: false,
           message: err.message || 'File upload error',
           error: err.code === 'LIMIT_FILE_SIZE' ? 'File too large. Maximum size is 10MB.' : err.message
         });
+      }
+      if (req.file) {
+        const check = validateProjectDocumentFile(req.file);
+        if (!check.valid) {
+          return res.status(check.status || 415).json({
+            success: false,
+            code: check.code,
+            message: check.message,
+          });
+        }
       }
       next();
     });
@@ -702,11 +713,22 @@ router.put('/:id', verifyToken, [param('id').isMongoId().withMessage('Invalid pr
     // Handle optional file upload
     uploadProjectDocument(req, res, (err) => {
       if (err) {
-        return res.status(400).json({
+        const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+        return res.status(status).json({
           success: false,
           message: err.message || 'File upload error',
           error: err.code === 'LIMIT_FILE_SIZE' ? 'File too large. Maximum size is 10MB.' : err.message
         });
+      }
+      if (req.file) {
+        const check = validateProjectDocumentFile(req.file);
+        if (!check.valid) {
+          return res.status(check.status || 415).json({
+            success: false,
+            code: check.code,
+            message: check.message,
+          });
+        }
       }
       next();
     });

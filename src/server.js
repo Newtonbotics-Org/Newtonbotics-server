@@ -128,6 +128,7 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 // Security middleware
 app.use(xss());
 app.use(hpp());
+app.use(require('./middleware/inputSanitizer').sanitizeInput);
 
 // Compression middleware
 app.use(compression());
@@ -177,6 +178,37 @@ app.get('/health/ready', async (req, res) => {
     database: db.hasMongoURI ? (db.isConnected ? 'Connected' : 'Not connected') : 'Not configured',
     databaseDetails: db,
   });
+});
+
+// Bounded in-flight API concurrency protection for Render Free (health probes stay exempt)
+let activeApiRequests = 0;
+app.use('/api/', (req, res, next) => {
+  const rawMax = parseInt(process.env.MAX_INFLIGHT_REQUESTS, 10);
+  const maxInflight = Number.isFinite(rawMax) ? Math.max(0, rawMax) : 150;
+  const enabled = process.env.NODE_ENV !== 'test' || process.env.TEST_INFLIGHT_LIMIT === 'true';
+  if (!enabled) return next();
+
+  if (activeApiRequests >= maxInflight) {
+    res.setHeader('Retry-After', '5');
+    return res.status(503).json({
+      success: false,
+      code: 'SERVER_BUSY',
+      message: 'Server is temporarily at capacity. Please retry shortly.',
+    });
+  }
+
+  activeApiRequests += 1;
+  let released = false;
+  const release = () => {
+    if (!released) {
+      released = true;
+      activeApiRequests = Math.max(0, activeApiRequests - 1);
+    }
+  };
+  res.on('finish', release);
+  res.on('close', release);
+  res.on('error', release);
+  return next();
 });
 
 // API routes
