@@ -4,11 +4,28 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    ignore:
+      - dependency-name: "@babel/*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "sanitize-html"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
+      babel-toolchain:
+        patterns:
+          - "@babel/*"
+      jest-toolchain:
+        patterns:
+          - "jest"
+          - "babel-jest"
       compatible-updates:
         patterns:
           - "*"
+        exclude-patterns:
+          - "@babel/*"
+          - "jest"
+          - "babel-jest"
+          - "sanitize-html"
         update-types:
           - "minor"
           - "patch"
