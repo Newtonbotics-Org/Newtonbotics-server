@@ -96,7 +96,32 @@ const upload = multer({
 // Middleware for single file upload (for project documents)
 const uploadProjectDocument = upload.single('document');
 
+const { validateUploadedBuffer } = require('./fileValidation');
+
+function validateProjectDocumentFile(file) {
+  if (!file) return { valid: true };
+  let buffer = file.buffer;
+  if (!buffer && file.path && fs.existsSync(file.path)) {
+    buffer = fs.readFileSync(file.path);
+  }
+  const result = validateUploadedBuffer({
+    buffer,
+    originalName: file.originalname,
+    mimeType: file.mimetype,
+    profile: 'project_document',
+  });
+  if (!result.valid && file.path && fs.existsSync(file.path)) {
+    try {
+      fs.unlinkSync(file.path);
+    } catch (_) {
+      // ignore cleanup errors
+    }
+  }
+  return result;
+}
+
 module.exports = {
   uploadProjectDocument,
+  validateProjectDocumentFile,
   projectDocumentsDir
 };
