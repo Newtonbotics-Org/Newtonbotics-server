@@ -42,7 +42,7 @@ const requireFabricationManager = (req, res, next) => {
   if (!canManageFabricationOrders(req.user)) {
     return res.status(403).json({
       success: false,
-      message: 'Access denied. Requires Admin, President, Vice-President, or Finance Manager role.',
+      message: 'Access denied. Requires Admin, President, Vice-President, Finance Manager, or Fabrication Manager role.',
     });
   }
   next();

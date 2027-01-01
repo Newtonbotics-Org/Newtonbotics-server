@@ -62,6 +62,10 @@ const subroleSchema = new mongoose.Schema({
     type: Boolean,
     default: true
   },
+  isHidden: {
+    type: Boolean,
+    default: false
+  },
   priority: {
     type: Number,
     default: 0,
@@ -112,9 +116,12 @@ subroleSchema.pre('save', function(next) {
   next();
 });
 
-// Static method to get active subroles
-subroleSchema.statics.getActiveSubroles = function() {
-  return this.find({ isActive: true }).sort({ category: 1, priority: -1, displayName: 1 });
+// Static method to get active subroles (excludes hidden subroles unless includeHidden is true)
+subroleSchema.statics.getActiveSubroles = function({ includeHidden = false } = {}) {
+  const query = includeHidden
+    ? { isActive: true }
+    : { isActive: true, isHidden: { $ne: true }, name: { $ne: 'fabrication_manager' } };
+  return this.find(query).sort({ category: 1, priority: -1, displayName: 1 });
 };
 
 // Static method to get subroles by category
@@ -163,6 +170,7 @@ subroleSchema.statics.seedDefaultSubroles = async function(adminUserId) {
     
     // Lab Operations
     { name: 'inventory_manager', displayName: 'Inventory Manager', category: 'lab_operations', description: 'Manages lab inventory' },
+    { name: 'fabrication_manager', displayName: 'Fabrication Manager', category: 'lab_operations', description: 'Manages 3D printing and laser engraving fabrication orders', isHidden: true },
     { name: 'equipment_specialist', displayName: 'Equipment Specialist', category: 'lab_operations', description: 'Specializes in equipment management' },
     { name: 'safety_officer', displayName: 'Safety Officer', category: 'lab_operations', description: 'Ensures lab safety' },
     { name: 'quality_assurance', displayName: 'Quality Assurance', category: 'lab_operations', description: 'Ensures quality standards' },
