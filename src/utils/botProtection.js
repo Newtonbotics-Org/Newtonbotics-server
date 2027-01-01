@@ -1,18 +1,30 @@
 const crypto = require('crypto');
 const rateLimit = require('express-rate-limit');
+const { ipKeyGenerator } = rateLimit;
 const { getClientIp } = require('./turnstile');
+
+function getRateLimitIpKey(req) {
+  const rawIp = getClientIp(req);
+  if (!rawIp || rawIp === 'unknown') return 'unknown';
+  try {
+    return ipKeyGenerator(rawIp);
+  } catch {
+    return rawIp;
+  }
+}
 
 function normalizeEmailKey(raw) {
   return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
 }
 
-function createEndpointRateLimiter({ windowMs, max, message, keyBuilder }) {
+function createEndpointRateLimiter({ windowMs, max, message, keyBuilder, skipSuccessfulRequests = false }) {
   return rateLimit({
     windowMs,
     max,
     standardHeaders: true,
     legacyHeaders: false,
-    keyGenerator: (req) => (keyBuilder ? keyBuilder(req) : getClientIp(req)),
+    skipSuccessfulRequests,
+    keyGenerator: (req) => (keyBuilder ? keyBuilder(req) : getRateLimitIpKey(req)),
     skip: () =>
       process.env.DISABLE_RATE_LIMIT === 'true' ||
       (process.env.NODE_ENV === 'test' && process.env.TEST_BOT_RATE_LIMIT !== 'true'),
@@ -119,17 +131,19 @@ function createDuplicateGuard({
 const loginIpLimiter = createEndpointRateLimiter({
   windowMs: parseInt(process.env.LOGIN_RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
   max: parseInt(process.env.LOGIN_IP_RATE_LIMIT_MAX, 10) || 30,
-  message: 'Too many login attempts from this network. Please try again later.',
+  skipSuccessfulRequests: true,
+  message: 'Too many failed login attempts from this network. Please try again later.',
 });
 
 const loginAccountLimiter = createEndpointRateLimiter({
   windowMs: parseInt(process.env.LOGIN_RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
-  max: parseInt(process.env.LOGIN_ACCOUNT_RATE_LIMIT_MAX, 10) || 8,
+  max: parseInt(process.env.LOGIN_ACCOUNT_RATE_LIMIT_MAX, 10) || 5,
+  skipSuccessfulRequests: true,
   keyBuilder: (req) => {
     const email = normalizeEmailKey(req.body?.email);
-    return email ? `login:${getClientIp(req)}:${email}` : `login:${getClientIp(req)}`;
+    return email ? `login:${getRateLimitIpKey(req)}:${email}` : `login:${getRateLimitIpKey(req)}`;
   },
-  message: 'Too many login attempts for this account. Please wait and try again.',
+  message: 'Too many failed login attempts for this account. Please wait and try again.',
 });
 
 const contactSubmitLimiter = createEndpointRateLimiter({
@@ -137,7 +151,7 @@ const contactSubmitLimiter = createEndpointRateLimiter({
   max: parseInt(process.env.CONTACT_RATE_LIMIT_MAX, 10) || 5,
   keyBuilder: (req) => {
     const email = normalizeEmailKey(req.body?.email);
-    return email ? `contact:${getClientIp(req)}:${email}` : `contact:${getClientIp(req)}`;
+    return email ? `contact:${getRateLimitIpKey(req)}:${email}` : `contact:${getRateLimitIpKey(req)}`;
   },
   message: 'Too many contact form submissions. Please try again later.',
 });
@@ -147,48 +161,86 @@ const newsletterSubscribeLimiter = createEndpointRateLimiter({
   max: parseInt(process.env.NEWSLETTER_RATE_LIMIT_MAX, 10) || 5,
   keyBuilder: (req) => {
     const email = normalizeEmailKey(req.body?.email);
-    return email ? `newsletter:${getClientIp(req)}:${email}` : `newsletter:${getClientIp(req)}`;
+    return email ? `newsletter:${getRateLimitIpKey(req)}:${email}` : `newsletter:${getRateLimitIpKey(req)}`;
   },
   message: 'Too many newsletter subscription attempts. Please try again later.',
 });
 
 const otpRequestLimiter = createEndpointRateLimiter({
-  windowMs: parseInt(process.env.OTP_RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
-  max: parseInt(process.env.OTP_RATE_LIMIT_MAX, 10) || 5,
+  windowMs: parseInt(process.env.OTP_RATE_LIMIT_WINDOW_MS, 10) || 10 * 60 * 1000,
+  max: parseInt(process.env.OTP_RATE_LIMIT_MAX, 10) || 3,
   keyBuilder: (req) => {
     const email = normalizeEmailKey(req.body?.email);
-    return email ? `otp:${email}` : `otp:${getClientIp(req)}`;
+    return email ? `otp:${email}` : `otp:${getRateLimitIpKey(req)}`;
   },
   message: 'Too many OTP requests. Please wait before requesting another code.',
 });
 
+const otpVerifyLimiter = createEndpointRateLimiter({
+  windowMs: parseInt(process.env.OTP_VERIFY_RATE_LIMIT_WINDOW_MS, 10) || 10 * 60 * 1000,
+  max: parseInt(process.env.OTP_VERIFY_RATE_LIMIT_MAX, 10) || 5,
+  keyBuilder: (req) => {
+    const email = normalizeEmailKey(req.body?.email);
+    return email ? `otp-verify:${getRateLimitIpKey(req)}:${email}` : `otp-verify:${getRateLimitIpKey(req)}`;
+  },
+  message: 'Too many OTP verification attempts. Please try again later.',
+});
+
 const passwordResetLimiter = createEndpointRateLimiter({
-  windowMs: parseInt(process.env.PASSWORD_RESET_RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
-  max: parseInt(process.env.PASSWORD_RESET_RATE_LIMIT_MAX, 10) || 8,
+  windowMs: parseInt(process.env.PASSWORD_RESET_RATE_LIMIT_WINDOW_MS, 10) || 60 * 60 * 1000,
+  max: parseInt(process.env.PASSWORD_RESET_RATE_LIMIT_MAX, 10) || 3,
   message: 'Too many password reset attempts. Please try again later.',
 });
 
 const registerLimiter = createEndpointRateLimiter({
-  windowMs: parseInt(process.env.REGISTER_RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
-  max: parseInt(process.env.REGISTER_RATE_LIMIT_MAX, 10) || 8,
+  windowMs: parseInt(process.env.REGISTER_RATE_LIMIT_WINDOW_MS, 10) || 60 * 60 * 1000,
+  max: parseInt(process.env.REGISTER_RATE_LIMIT_MAX, 10) || 5,
   message: 'Too many registration attempts. Please try again later.',
+});
+
+const publicReadLimiter = createEndpointRateLimiter({
+  windowMs: parseInt(process.env.PUBLIC_READ_RATE_LIMIT_WINDOW_MS, 10) || 60 * 1000,
+  max: parseInt(process.env.PUBLIC_READ_RATE_LIMIT_MAX, 10) || 120,
+  message: 'Too many public API requests. Please slow down and try again.',
+});
+
+const authenticatedReadLimiter = createEndpointRateLimiter({
+  windowMs: parseInt(process.env.AUTH_READ_RATE_LIMIT_WINDOW_MS, 10) || 60 * 1000,
+  max: parseInt(process.env.AUTH_READ_RATE_LIMIT_MAX, 10) || 300,
+  keyBuilder: (req) => (req.user?.id ? `read:${req.user.id}` : `read:${getRateLimitIpKey(req)}`),
+  message: 'Too many API read requests. Please slow down and try again.',
+});
+
+const adminMutationLimiter = createEndpointRateLimiter({
+  windowMs: parseInt(process.env.ADMIN_MUTATION_RATE_LIMIT_WINDOW_MS, 10) || 60 * 1000,
+  max: parseInt(process.env.ADMIN_MUTATION_RATE_LIMIT_MAX, 10) || 60,
+  keyBuilder: (req) => (req.user?.id ? `admin-mut:${req.user.id}` : `admin-mut:${getRateLimitIpKey(req)}`),
+  message: 'Too many administrative changes in a short period. Please try again shortly.',
 });
 
 const projectRequestLimiter = createEndpointRateLimiter({
   windowMs: parseInt(process.env.PROJECT_REQUEST_RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
   max: parseInt(process.env.PROJECT_REQUEST_RATE_LIMIT_MAX, 10) || 10,
-  keyBuilder: (req) => (req.user?.id ? `projreq:${req.user.id}` : `projreq:${getClientIp(req)}`),
+  keyBuilder: (req) => (req.user?.id ? `projreq:${req.user.id}` : `projreq:${getRateLimitIpKey(req)}`),
   message: 'Too many project requests submitted. Please try again later.',
 });
 
 const uploadLimiter = createEndpointRateLimiter({
-  windowMs: parseInt(process.env.UPLOAD_RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
-  max: parseInt(process.env.UPLOAD_RATE_LIMIT_MAX, 10) || 20,
-  keyBuilder: (req) => (req.user?.id ? `upload:${req.user.id}` : `upload:${getClientIp(req)}`),
+  windowMs: parseInt(process.env.UPLOAD_RATE_LIMIT_WINDOW_MS, 10) || 60 * 1000,
+  max: parseInt(process.env.UPLOAD_RATE_LIMIT_MAX, 10) || 10,
+  keyBuilder: (req) => (req.user?.id ? `upload:${req.user.id}` : `upload:${getRateLimitIpKey(req)}`),
   message: 'Too many upload requests. Please try again later.',
 });
 
+const exportLimiter = createEndpointRateLimiter({
+  windowMs: parseInt(process.env.EXPORT_RATE_LIMIT_WINDOW_MS, 10) || 60 * 1000,
+  max: parseInt(process.env.EXPORT_RATE_LIMIT_MAX, 10) || 10,
+  keyBuilder: (req) => (req.user?.id ? `export:${req.user.id}` : `export:${getRateLimitIpKey(req)}`),
+  message: 'Too many export requests. Please try again later.',
+});
+
 module.exports = {
+  getRateLimitIpKey,
   createEndpointRateLimiter,
   rejectHoneypot,
   createDuplicateGuard,
@@ -197,8 +249,13 @@ module.exports = {
   contactSubmitLimiter,
   newsletterSubscribeLimiter,
   otpRequestLimiter,
+  otpVerifyLimiter,
   passwordResetLimiter,
   registerLimiter,
+  publicReadLimiter,
+  authenticatedReadLimiter,
+  adminMutationLimiter,
   projectRequestLimiter,
   uploadLimiter,
+  exportLimiter,
 };
