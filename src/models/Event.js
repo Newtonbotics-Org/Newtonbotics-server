@@ -200,6 +200,8 @@ eventSchema.pre('save', function(next) {
 });
 
 eventSchema.index({ type: 1, startDate: 1 });
+eventSchema.index({ status: 1, startDate: 1 });
+eventSchema.index({ startDate: -1 });
 eventSchema.index({ requiresRegistration: 1 });
 eventSchema.index({ registrationDeadline: 1 });
 eventSchema.index({ 'featureOptions.showInNav': 1 });

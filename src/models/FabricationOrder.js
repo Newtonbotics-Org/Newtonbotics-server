@@ -155,6 +155,10 @@ const fabricationOrderSchema = new mongoose.Schema(
 
 fabricationOrderSchema.index({ createdAt: -1 });
 fabricationOrderSchema.index({ status: 1, createdAt: -1 });
+fabricationOrderSchema.index({ isDeleted: 1, serviceType: 1, createdAt: -1 });
+fabricationOrderSchema.index({ isDeleted: 1, status: 1, createdAt: -1 });
+fabricationOrderSchema.index({ isDeleted: 1, paymentStatus: 1, status: 1, createdAt: 1 });
+fabricationOrderSchema.index({ customerEmail: 1, createdAt: -1 });
 
 const FabricationOrder = mongoose.model('FabricationOrder', fabricationOrderSchema);
 FabricationOrder.ORDER_STATUSES = ORDER_STATUSES;
