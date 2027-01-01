@@ -12,6 +12,7 @@ const {
   verifyToken, 
   requireAdmin 
 } = require('../middleware/auth');
+const { hasFullAdminAccess } = require('../config/adminPermissions');
 const logger = require('../utils/logger');
 const { pickFields } = require('../utils/pickFields');
 
@@ -243,7 +244,8 @@ router.get('/', requireAdmin, searchValidation, asyncHandler(async (req, res) =>
 // @desc    Get active subroles (for user assignment)
 // @access  Private
 router.get('/active', asyncHandler(async (req, res) => {
-  const subroles = await Subrole.getActiveSubroles();
+  const includeHidden = hasFullAdminAccess(req.user);
+  const subroles = await Subrole.getActiveSubroles({ includeHidden });
 
   res.json({
     success: true,

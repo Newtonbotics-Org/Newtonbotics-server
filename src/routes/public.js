@@ -6,6 +6,7 @@ const { getPublicImpactMetrics } = require('../services/impactMetricsService');
 const { asyncHandler } = require('../middleware/errorHandler');
 const { getConnectionStatus } = require('../config/database');
 const { getAcademicYearStatus } = require('../services/academicYearService');
+const { HIDDEN_SUBROLES, filterPublicSubroles } = require('../config/adminPermissions');
 const { asSafeString } = require('../utils/querySafety');
 
 // Helper function to check database connection
@@ -59,7 +60,7 @@ function mapPublicUser(userDoc, options = {}) {
     fullName: user.fullName,
     displayName: user.displayName,
     role: user.role,
-    subroles: user.subroles || [],
+    subroles: filterPublicSubroles(user.subroles),
     specialization: user.specialization,
     experienceYears: user.experienceYears,
     department: user.department,
@@ -276,10 +277,11 @@ router.get('/leadership-team', asyncHandler(async (req, res) => {
   const limit = Math.min(parseInt(req.query.limit, 10) || 20, 100);
   const skip = Math.max(parseInt(req.query.skip, 10) || 0, 0);
 
+  const hiddenSubrolesList = Array.from(HIDDEN_SUBROLES);
   const filter = {
     isActive: true,
     role: 'team_member',
-    subroles: { $exists: true, $ne: [], $not: { $size: 0 } } // Has at least one subrole
+    subroles: { $elemMatch: { $nin: hiddenSubrolesList } } // Has at least one public (non-hidden) subrole
   };
 
   if (department) filter.department = department;
@@ -335,13 +337,15 @@ router.get('/team-directory', asyncHandler(async (req, res) => {
   const limit = Math.min(parseInt(req.query.limit, 10) || 20, 100);
   const skip = Math.max(parseInt(req.query.skip, 10) || 0, 0);
 
+  const hiddenSubrolesList = Array.from(HIDDEN_SUBROLES);
   const filter = {
     isActive: true,
     role: 'team_member',
     $or: [
       { subroles: { $exists: false } }, // No subroles field
       { subroles: { $size: 0 } }, // Empty subroles array
-      { subroles: null } // Null subroles
+      { subroles: null }, // Null subroles
+      { subroles: { $not: { $elemMatch: { $nin: hiddenSubrolesList } } } } // Only hidden subroles
     ]
   };
 

@@ -4,6 +4,8 @@ const SUBROLE_ALIASES = Object.freeze({
 
 const FULL_ACCESS_SUBROLES = new Set(['lab_president', 'lab_vice_president']);
 
+const HIDDEN_SUBROLES = new Set(['fabrication_manager']);
+
 const ADMIN_ROLE_PAGE_MATRIX = Object.freeze({
   lab_president: ['*'],
   lab_vice_president: ['*'],
@@ -12,6 +14,7 @@ const ADMIN_ROLE_PAGE_MATRIX = Object.freeze({
   finance_manager: ['dashboard', 'inventory', 'project_inventory', 'orders', 'reimbursements', 'budget', 'project_requests'],
   social_media_manager: ['dashboard', 'events', 'news', 'achievements', 'media', 'contact'],
   inventory_manager: ['dashboard', 'events', 'inventory', 'project_inventory', 'project_requests'],
+  fabrication_manager: ['dashboard', 'orders'],
 });
 
 function normalizeSubrole(value) {
@@ -58,12 +61,24 @@ function hasSubrole(user, target) {
   return getNormalizedSubroles(user).includes(normalizedTarget);
 }
 
+function isHiddenSubrole(value) {
+  return HIDDEN_SUBROLES.has(normalizeSubrole(value));
+}
+
+function filterPublicSubroles(subroles) {
+  if (!Array.isArray(subroles)) return [];
+  return subroles.filter((item) => !isHiddenSubrole(item));
+}
+
 module.exports = {
   ADMIN_ROLE_PAGE_MATRIX,
   FULL_ACCESS_SUBROLES,
+  HIDDEN_SUBROLES,
   normalizeSubrole,
   getNormalizedSubroles,
   hasFullAdminAccess,
   hasAdminPagePermission,
   hasSubrole,
+  isHiddenSubrole,
+  filterPublicSubroles,
 };
